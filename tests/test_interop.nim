@@ -92,6 +92,7 @@ proc runSshExecOnOurServer(kexAlgo, cipher: string, mac = ""): bool =
   let hk = generateEdKey()
   var apps = initTable[pointer, SrvApp]()
   var sawExec = ""
+  var sawStrict = false
   var srv: SshServer
   srv = newSshServer(hk, "127.0.0.1", port,
     kexOffer = @[kexAlgo],
@@ -107,6 +108,9 @@ proc runSshExecOnOurServer(kexAlgo, cipher: string, mac = ""): bool =
         routeSrvApp(srv, c, app, m, p, q)
         if app.hasExec:
           sawExec = app.execCmd
+        # Modern ssh advertises kex-strict-c: we must have armed reset.
+        if c.session.peerStrictKex:
+          sawStrict = true
     ,
     onClose = proc(c: ServerConn) =
       apps.del(cast[pointer](c))
@@ -144,10 +148,12 @@ proc runSshExecOnOurServer(kexAlgo, cipher: string, mac = ""): bool =
       discard
     sshCode = sshProc.peekExitCode()
     sshProc.close()
-    result = sawExec == "echo hello-interop" and sshCode == 0 and sshOut == "ok\n"
+    result = sawExec == "echo hello-interop" and sshCode == 0 and
+      sshOut == "ok\n" and sawStrict
     if not result:
       echo "INTEROP DIAG kex=", kexAlgo, " cipher=", cipher, " mac=", mac,
-        " code=", sshCode, " out=", repr(sshOut), " err=", repr(sshErr)
+        " code=", sshCode, " out=", repr(sshOut), " err=", repr(sshErr),
+        " strict=", sawStrict
   finally:
     srv.close()
 
@@ -329,11 +335,14 @@ proc runOurClientOnSshd(kexAlgo, cipher: string, mac = ""): bool =
   finally:
     cli.close()
   result = authed and chanOpened and gotData == "from-nssh\n" and
-    gotStatus == 0 and gotClosed
+    gotStatus == 0 and gotClosed and cli.session.peerStrictKex and
+    "ssh-ed25519" in cli.session.serverSigAlgs
   if not result:
     echo "INTEROP DIAG client kex=", kexAlgo, " cipher=", cipher, " mac=", mac,
       " authed=", authed, " chan=", chanOpened, " data=", repr(gotData),
-      " status=", gotStatus, " closed=", gotClosed
+      " status=", gotStatus, " closed=", gotClosed,
+      " strict=", cli.session.peerStrictKex,
+      " sigalgs=", cli.session.serverSigAlgs
 
 test "B: our client runs exec on system sshd":
   if not (haveTool("sshd") and haveTool("ssh-keygen")):

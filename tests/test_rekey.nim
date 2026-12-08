@@ -67,7 +67,6 @@ test "client-initiated rekey preserves session id, rotates keys, traffic flows":
   var (cli, srv) = openPair()
   let sid = cli.sessionId
   let k0 = cli.K
-  let s0 = cli.sendSeq
   check cli.requestRekey()
   let r = pump(cli, srv)
   check countKind(r.cEv, evRekeyDone) == 1
@@ -80,8 +79,11 @@ test "client-initiated rekey preserves session id, rotates keys, traffic flows":
   check cli.K.len > 0
   # Fresh ephemeral overwhelmingly rotates K.
   check cli.K != k0
-  # Sequence numbers continue, never reset (RFC 4253 §6.4).
-  check cli.sendSeq > s0
+  # Both sides advertised strict-kex, so sequence numbers restart at
+  # NEWKEYS (Terrapin mitigation) instead of continuing (RFC 4253 §6.4).
+  check cli.peerStrictKex
+  check srv.peerStrictKex
+  check cli.sendSeq == 0 # KEXINIT, KEXDH_INIT, NEWKEYS sent, then reset
   check cli.recvSeq > 0
   cli.sendIgnore("after-rekey")
   let r2 = pump(cli, srv)

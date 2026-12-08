@@ -9,6 +9,7 @@
 import std/sysrand
 import std/sequtils
 import std/monotimes
+import std/strutils
 
 import ./codec
 import ./transport
@@ -23,6 +24,7 @@ const
   MsgDebug* = 4'u8
   MsgServiceRequest* = 5'u8
   MsgServiceAccept* = 6'u8
+  MsgExtInfo* = 7'u8 ## RFC 8308 extension negotiation (server -> client)
   MsgKexInit* = 20'u8
   MsgNewKeys* = 21'u8
   MsgKexDhInit* = 30'u8
@@ -134,6 +136,10 @@ type
     recvActive*: bool
     sendSeq*: uint32
     recvSeq*: uint32
+    peerStrictKex*: bool ## peer's KEXINIT carried strict-kex: reset
+      ## sequence numbers to 0 at NEWKEYS (Terrapin mitigation)
+    peerExtInfoC*: bool ## peer (client) accepts EXT_INFO after NEWKEYS
+    serverSigAlgs*: seq[string] ## from EXT_INFO server-sig-algs, if seen
     inBuf*: seq[byte]
     outbox*: seq[seq[byte]]
     # ── RFC 4253 §9 rekey state ──
@@ -274,7 +280,13 @@ proc parseKexInit*(payload: openArray[byte]): array[10, seq[string]] =
     raise newException(SshSessionError, "ssh session: KEXINIT trailing bytes")
 
 proc localLists(s: SshSession): array[10, seq[string]] =
-  result[0] = s.kexOffer
+  # Strict-kex / ext-info indicators ride the kex name list, role-side:
+  # the peer honors the indicator it sees and ignores unknown names.
+  # Fresh seqs via `&` so the configured offers are never mutated.
+  if s.role == rClient:
+    result[0] = s.kexOffer & @[KexStrictClient, KexExtInfoC]
+  else:
+    result[0] = s.kexOffer & @[KexStrictServer]
   result[1] = s.hostKeyOffer
   result[2] = s.cipherOffer.mapIt($it)
   result[3] = s.cipherOffer.mapIt($it)
@@ -354,9 +366,10 @@ proc isAllowedDuringRekey(msgType: byte): bool {.inline.} =
 
 proc sendPayloadInner(s: var SshSession, payload: openArray[byte]) =
   ## BPP-encode (+ encrypt/MAC when active), queue wire bytes, bump seqno.
-  ## Sequence numbers are never reset across rekey (RFC 4253 §6.4); the
-  ## caller must rekey before 2^32. Raises instead of wrapping as a
-  ## last-resort guard (policy triggers long before).
+  ## Sequence numbers continue across rekey (RFC 4253 §6.4) unless strict
+  ## kex is in effect, which resets them to 0 at NEWKEYS (Terrapin
+  ## mitigation); the caller must still rekey before 2^32. Raises instead
+  ## of wrapping as a last-resort guard (policy triggers long before).
   if s.sendSeq == high(uint32):
     raise newException(SshSessionError, "ssh session: sequence rollover, rekey first")
   # When keys are active, the cipher kind lives in the directional state
@@ -792,11 +805,25 @@ proc verifyHostKey(s: var SshSession, pubkey: array[32, byte],
     # so existing tests keep working; real apps should set onHostKey.
     return s.autoTrust
 
+proc buildExtInfo(sigAlgs: openArray[string]): seq[byte] =
+  ## RFC 8308 server extension advertisement (currently server-sig-algs).
+  var w = initWriter()
+  w.writeByte(MsgExtInfo)
+  w.writeUint32(1)
+  w.writeString("server-sig-algs")
+  w.writeNameList(sigAlgs)
+  result = w.toBytes()
+
 proc sendNewKeys(s: var SshSession) =
   var n = initWriter()
   n.writeByte(MsgNewKeys)
   # NEWKEYS travels under the OLD keys (§7.3); the switch happens after.
+  # It is also the last packet of the old sequence space: under strict
+  # kex everything queued after it (EXT_INFO, then traffic) restarts
+  # at zero (Terrapin mitigation).
   s.sendPayloadInner(n.toBytes())
+  if s.peerStrictKex:
+    s.sendSeq = 0
   if s.stage == stOpen:
     # Rekey path: flip the send direction to pending keys now. All
     # messages sent after this MUST use the new keys (§7.3).
@@ -807,6 +834,10 @@ proc sendNewKeys(s: var SshSession) =
     s.rekey = rsNewKeysSent
   else:
     s.sendActive = true
+  if s.role == rServer and s.peerExtInfoC:
+    # First message under the new keys: our extension list. Queued via
+    # Inner (bypasses the §7.1 rekey gate, like NEWKEYS itself).
+    s.sendPayloadInner(buildExtInfo(@[HostKeyEd25519]))
 
 proc handleKexDhInit(s: var SshSession, payload: openArray[byte],
     events: var seq[SessionEvent]) =
@@ -941,11 +972,21 @@ proc handleKexDhReply(s: var SshSession, payload: openArray[byte],
 
 # ── message dispatch ────────────────────────────────────────────────────────
 
+proc notePeerKexFlags(s: var SshSession, peer: array[10, seq[string]]) =
+  ## Record strict-kex / ext-info indicators from a fresh KEXINIT pair
+  ## (initial or rekey): each side honors the indicator the peer sent.
+  ## Updated per exchange, so a rekey's NEWKEYS applies that rekey's flags.
+  let wantStrict =
+    if s.role == rClient: KexStrictServer else: KexStrictClient
+  s.peerStrictKex = wantStrict in peer[0]
+  s.peerExtInfoC = KexExtInfoC in peer[0]
+
 proc negotiatePending(s: var SshSession, peerPayload: openArray[byte]) =
   ## Fill pending* algorithm selections from fresh KEXINIT pair.
   ## Client preference wins on both sides (RFC 4253 §7.1).
   s.pendingIPeer = peerPayload.toSeq()
   let peer = parseKexInit(peerPayload)
+  s.notePeerKexFlags(peer)
   var locR = initReader(s.pendingILocal)
   discard locR.readByte()
   discard locR.readRaw(16)
@@ -1007,6 +1048,7 @@ proc handleMessage(s: var SshSession, payload: openArray[byte]): seq[SessionEven
       raise newException(SshSessionError, "ssh session: unexpected KEXINIT")
     s.iPeer = payload.toSeq()
     let peer = parseKexInit(payload)
+    s.notePeerKexFlags(peer)
     let loc = s.localLists()
     # cLists is always the CLIENT's lists, svLists the SERVER's, so both
     # sides compute identical selections (client preference order wins).
@@ -1057,13 +1099,39 @@ proc handleMessage(s: var SshSession, payload: openArray[byte]): seq[SessionEven
       s.keys.fromPeer = s.pendingKeys.fromPeer
       s.recvActive = true
       s.recvNewKeysGot = true
+      if s.peerStrictKex:
+        # This NEWKEYS arrived under the old seqno; what follows restarts.
+        s.recvSeq = 0
       s.completeRekeyIfDone(result)
       return
     s.recvActive = true
+    if s.peerStrictKex:
+      s.recvSeq = 0
     if s.sendActive and s.recvActive and s.stage == stNewKeys:
       s.stage = stOpen
       s.lastRekeyNanos = nowNanos()
       result.add(SessionEvent(kind: evReady))
+  of MsgExtInfo:
+    # RFC 8308: server extension advertisement, right after its NEWKEYS.
+    # Valid once key exchange completed at least the recv side (stNewKeys
+    # or stOpen, including mid-rekey); earlier is a protocol violation.
+    if s.stage != stNewKeys and s.stage != stOpen:
+      raise newException(SshSessionError, "ssh session: unexpected EXT_INFO")
+    var r = initReader(payload)
+    discard r.readByte()
+    let nExt = r.readUint32()
+    for _ in 0 ..< nExt:
+      let name = r.readStringStr()
+      let data = r.readString()
+      if name == "server-sig-algs":
+        # The value is a name-list whose framing was already consumed
+        # by readString: raw comma-joined bytes, no inner length prefix.
+        if data.len == 0:
+          s.serverSigAlgs = @[]
+        else:
+          s.serverSigAlgs = cast[string](data).split(',')
+    if not r.isExhausted():
+      raise newException(SshSessionError, "ssh session: EXT_INFO trailing bytes")
   of MsgDisconnect:
     var reason = 0'u32
     var text = "peer disconnected"

@@ -18,6 +18,14 @@ import nssh/codec
 const
   KexCurve25519Sha256* = "curve25519-sha256"
   KexGroup14Sha256* = "diffie-hellman-group14-sha256"
+  # Terrapin (CVE-2023-48795) strict-kex indicators (OpenSSH PROTOCOL):
+  # each side appends its own to its kex list; seeing the peer's means
+  # sequence numbers reset to zero at NEWKEYS instead of continuing.
+  KexStrictClient* = "kex-strict-c-v00@openssh.com"
+  KexStrictServer* = "kex-strict-s-v00@openssh.com"
+  # Extension negotiation indicator: a client offering this accepts
+  # SSH_MSG_EXT_INFO (type 7) after the server's NEWKEYS.
+  KexExtInfoC* = "ext-info-c"
 
 type
   SshKexError* = object of ValueError

@@ -489,6 +489,8 @@ gracefully when OpenSSH is missing. `examples/sftp_loopback.nim` and
 - [x] OpenSSH framing fixes: ETM clear-length CTR packets, GCM nonce from the full KEX IV
 - [x] Session state machine: handshake, NEWKEYS, encrypted transport, disconnect
 - [x] Auth methods none, publickey (ed25519), and password, client and server
+- [x] Terrapin mitigation: strict-kex indicators (`kex-strict-c/s-v00@openssh.com`) with sequence-number reset to zero at NEWKEYS
+- [x] Extension negotiation: `ext-info-c` indicator, EXT_INFO (type 7) parse and emit, `server-sig-algs` advertisement
 - [x] Known-hosts verification with strict and trust-on-first-use modes
 - [x] Transparent RFC 4253 rekeying with automatic triggers (1 GB / 1M packets / 3600 s)
 - [x] Opt-in keepalive IGNORE timer plus idle timeout

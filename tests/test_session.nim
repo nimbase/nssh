@@ -56,6 +56,67 @@ proc hasError(ev: seq[SessionEvent]): bool =
       return true
   return false
 
+test "strict-kex and ext-info negotiate in loopback":
+  let hk = generateEdKey()
+  var cli = initClient(autoTrust = true)
+  var srv = initServer(hk)
+  cli.startHandshake()
+  srv.startHandshake()
+  let (cEv, sEv) = pump(cli, srv)
+  check hasReady(cEv)
+  check hasReady(sEv)
+  check cli.stage == stOpen
+  check srv.stage == stOpen
+  # Each side saw the peer's strict indicator; only the client offers
+  # ext-info-c, so only the server records it.
+  check cli.peerStrictKex
+  check srv.peerStrictKex
+  check srv.peerExtInfoC
+  check not cli.peerExtInfoC
+  # The server advertised server-sig-algs right after its NEWKEYS.
+  check cli.serverSigAlgs == @[HostKeyEd25519]
+  check srv.serverSigAlgs.len == 0 # servers never receive EXT_INFO here
+  # Strict reset actually happened: post-handshake counters restarted.
+  check cli.sendSeq == 0
+  check srv.sendSeq == 1 # + EXT_INFO after its NEWKEYS
+
+test "peer KEXINIT without indicators leaves strict flags off":
+  let hk = generateEdKey()
+  var srv = initServer(hk)
+  srv.startHandshake()
+  for ev in srv.receiveBytes(encodeVersionLine("SSH-2.0-fake")):
+    check ev.kind != evErrorMsg
+  check srv.stage == stKexInit
+  var cookie: array[16, byte]
+  let kexPayload = buildKexInit(cookie,
+    @[KexCurve25519Sha256], @[HostKeyEd25519],
+    @[$ckAes128Ctr], @[$ckAes128Ctr],
+    @[$mkHmacSha256], @[$mkHmacSha256],
+    @["none"], @["none"], @[], @[])
+  let ev = srv.receiveBytes(encodePacket(kexPayload, 8))
+  check not hasError(ev)
+  check not srv.peerStrictKex
+  check not srv.peerExtInfoC
+  check srv.stage == stKexDh
+
+test "malformed EXT_INFO closes with error, not defect":
+  let hk = generateEdKey()
+  var cli = initClient(autoTrust = true)
+  var srv = initServer(hk)
+  cli.startHandshake()
+  srv.startHandshake()
+  discard pump(cli, srv)
+  check cli.stage == stOpen
+  var w = initWriter()
+  w.writeByte(MsgExtInfo)
+  w.writeUint32(1)
+  w.writeString("server-sig-algs")
+  w.writeString(HostKeyEd25519)
+  w.writeByte(0xFF) # trailing garbage
+  let ev = cli.receiveBytes(encodePacket(w.toBytes(), 8))
+  check hasError(ev)
+  check cli.stage == stClosed
+
 test "loopback handshake diffie-hellman-group14-sha256":
   let hk = generateEdKey()
   var cli = initClient(autoTrust = true)
