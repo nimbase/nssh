@@ -531,7 +531,7 @@ gracefully when OpenSSH is missing. `examples/sftp_loopback.nim` and
 
 ### Next
 
-- [ ] More key exchange: groups 15-18, DH-GEX, ecdh-nistp, strict-kex (Terrapin mitigation)
+- [ ] More key exchange: groups 15-18, DH-GEX, ecdh-nistp
 - [x] RSA host-key verification: `ssh-rsa` blobs, `rsa-sha2-256/512`
   signatures (PKCS#1 v1.5), OpenSSL backend by default with a pure-Nim
   nimcypher backend behind `-d:nsshPureRsa`, wired into KEXDH

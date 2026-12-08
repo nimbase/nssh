@@ -24,6 +24,12 @@ import nssh/codec
 when defined(posix):
   import std/posix
 
+when defined(linux):
+  # lutimes(2) is missing from Nim's posix wrapper (same gap as macOS,
+  # which takes the fallback branch below). Bind libc directly.
+  proc lutimes(path: cstring, times: ptr Timeval): cint
+    {.importc: "lutimes", header: "<sys/time.h>".}
+
 type
   SftpError* = object of CatchableError
     ## Backend failure carrying an SSH_FX_* status code.
