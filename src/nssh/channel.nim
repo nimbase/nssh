@@ -354,6 +354,15 @@ proc sendClose*(m: var ChannelMux, id: uint32) =
   c.pendingExt.setLen(0)
   m.channels[id] = c
 
+proc pendingBytes*(m: ChannelMux, id: uint32): int =
+  ## Bytes stashed behind a shut peer window (normal + extended).
+  ## Streaming uploaders pause when this grows and resume on
+  ## `cevWindowAdjust`.
+  if id notin m.channels:
+    return 0
+  let c = m.channels[id]
+  c.pendingSend.len + c.pendingExt.len
+
 proc maybeReap(m: var ChannelMux, id: uint32) =
   ## Drop fully-closed channels (close sent and received).
   let c = m.channels.getOrDefault(id, Channel(state: chClosed, closeSent: true))

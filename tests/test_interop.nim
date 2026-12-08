@@ -20,6 +20,7 @@ import nssh/auth
 import nssh/channel
 import nssh/codec
 import nssh/sftp
+import nssh/sftp_client
 
 proc freePort(): int =
   var s = newSocket()
@@ -465,3 +466,282 @@ test "C: openssh sftp client round trips on our server":
   if not (haveTool("sftp") and haveTool("ssh-keygen")):
     skip()
   check runSftpOnOurServer()
+
+# ── D: OUR sftp client against system sshd/sftp-server ─────────────────────────
+
+proc runOurSftpClientOnSshd(): bool =
+  ## Our SftpClient runs a full file + extension round trip against the
+  ## system `sshd` sftp subsystem. Returns true only when every op
+  ## succeeds with id-matched responses.
+  let tag = "d-" & $getCurrentProcessId()
+  let tmp = getTempDir() / ("nssh-interop-" & tag)
+  createDir(tmp)
+  setFilePermissions(tmp, {fpUserExec, fpUserWrite, fpUserRead})
+  defer: removeDir(tmp)
+  let hostKeyPath = tmp / "host_ed"
+  doAssert execShellCmd("ssh-keygen -q -t ed25519 -N '' -f " & hostKeyPath) == 0
+  let userKey = generateEdKey()
+  writeFile(tmp / "authorized_keys", encodeAuthorizedKeysLine(userKey.pubkey) & "\n")
+  setFilePermissions(tmp / "authorized_keys",
+    {fpUserWrite, fpUserRead})
+  var sftpSrv = ""
+  for p in ["/usr/libexec/sftp-server", "/usr/lib/openssh/sftp-server",
+            "/usr/lib/ssh/sftp-server"]:
+    if fileExists(p):
+      sftpSrv = p
+      break
+  if sftpSrv.len == 0:
+    let f = findExe("sftp-server")
+    if f != "":
+      sftpSrv = f
+  let cfgPath = tmp / "sshd_config"
+  let port = freePort()
+  var cfg =
+    "Port " & $port & "\n" &
+    "ListenAddress 127.0.0.1\n" &
+    "HostKey " & hostKeyPath & "\n" &
+    "PidFile " & tmp / "sshd.pid" & "\n" &
+    "AuthorizedKeysFile " & tmp / "authorized_keys" & "\n" &
+    "PasswordAuthentication no\n" &
+    "PubkeyAuthentication yes\n" &
+    "ChallengeResponseAuthentication no\n" &
+    "UsePAM no\n"
+  if sftpSrv.len > 0:
+    cfg.add("Subsystem sftp " & sftpSrv & "\n")
+  writeFile(cfgPath, cfg)
+  let logPath = tmp / "sshd.log"
+  let sshdBin = findExe("sshd")
+  doAssert sshdBin != ""
+  let sshdProc = startProcess(sshdBin,
+    args = @["-f", cfgPath, "-E", logPath], options = {poUsePath})
+  defer:
+    sshdProc.kill()
+    sshdProc.close()
+  var up = false
+  for _ in 0 ..< 100:
+    var probe = newSocket()
+    try:
+      probe.connect("127.0.0.1", Port(port))
+      up = true
+      probe.close()
+      break
+    except OSError:
+      sleep(50)
+  if not up:
+    echo "INTEROP DIAG D: sshd never listened"
+    return false
+
+  let user = getEnv("USER", "nobody")
+  let base = getTempDir() / ("nssh-interop-d-" & tag)
+  var diags: seq[string] = @[]
+  proc fail(msg: string) =
+    diags.add(msg)
+
+  var authed = false
+  var authDone = false
+  var subSent = false
+  var subFailed = false
+  var initSent = false
+  var gotClosed = false
+  var ca = initAuthClient("", [0'u8, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    userKey)
+  var cm = initMux(false)
+  var scli = initSftpClient()
+  var schId: uint32 = 0
+  var cli: SshClient
+  cli = dial("127.0.0.1", port, autoTrust = true,
+    onReady = proc(c: SshClient) =
+      ca = initAuthClient(user, c.session.sessionId, userKey)
+      ca.authStart()
+      for p in ca.takeOutbox():
+        c.sendRaw(p)
+    ,
+    onPacket = proc(c: SshClient, m: byte, p: seq[byte], q: uint32) =
+      if m < 80 and not authDone:
+        let ev = ca.authFeed(p, q)
+        for q in ca.takeOutbox():
+          c.sendRaw(q)
+        if ev.kind == acSuccess:
+          authDone = true
+          authed = true
+          schId = cm.openSessionChannel()
+          for q in cm.takeOutbox():
+            c.sendRaw(q)
+      elif m >= 90:
+        for ev in cm.feed(p, q):
+          case ev.kind
+          of cevOpened:
+            if not subSent:
+              subSent = true
+              cm.requestSubsystem(ev.localId, "sftp")
+              for q in cm.takeOutbox():
+                c.sendRaw(q)
+          of cevRequestOk:
+            if subSent and not initSent:
+              initSent = true
+              scli.outbox.add(clientInitPacket(3))
+              for req in scli.takeSftpOutbox():
+                discard cm.sendData(ev.localId, req)
+              for q in cm.takeOutbox():
+                c.sendRaw(q)
+          of cevRequestFail:
+            subFailed = true
+          of cevData:
+            scli.sftpFeed(ev.data)
+          of cevEof, cevClose:
+            gotClosed = true
+          else:
+            discard
+        for q in cm.takeOutbox():
+          c.sendRaw(q)
+    ,
+    onError = proc(c: SshClient, msg: string) =
+      diags.add("client err: " & msg)
+    ,
+  )
+
+  proc flushSftp() =
+    for req in scli.takeSftpOutbox():
+      discard cm.sendData(schId, req)
+    for q in cm.takeOutbox():
+      cli.sendRaw(q)
+
+  proc waitResp(id: uint32): SftpResponse =
+    for _ in 0 ..< 240:
+      cli.poll(25)
+      try:
+        return scli.expectResponse(id)
+      except SftpError:
+        discard
+    raise newException(ValueError, "timeout waiting sftp id " & $id)
+
+  template sc(op: untyped): SftpResponse =
+    block:
+      let theId = op
+      flushSftp()
+      waitResp(theId)
+
+  var ok = true
+  try:
+    for _ in 0 ..< 240:
+      cli.poll(25)
+      if scli.serverVersion == 3 or subFailed:
+        break
+    if scli.serverVersion != 3:
+      fail("no VERSION (subFailed=" & $subFailed & ")")
+      ok = false
+    elif ExtPosixRename notin scli.extensions:
+      fail("server hides posix-rename")
+      ok = false
+    if ok:
+      sc(scli.mkdir(base)).checkStatusOk("mkdir")
+      let wh = sc(scli.openFile(base / "f.txt",
+        OpenWrite or OpenCreat or OpenTrunc)).requireHandle("open w")
+      sc(scli.write(wh, 0, @[byte('h'), byte('e'), byte('l'),
+        byte('l'), byte('o'), byte('-'), byte('d'), byte('\n')]
+        )).checkStatusOk("write")
+      sc(scli.close(wh)).checkStatusOk("close")
+      let st = sc(scli.stat(base / "f.txt")).requireAttrs("stat")
+      if (st.mask and AttrSize) == 0 or st.size != 8:
+        fail("stat size")
+        ok = false
+      let rh = sc(scli.openFile(base / "f.txt",
+        OpenRead)).requireHandle("open r")
+      let data = sc(scli.read(rh, 0, 64)).requireData("read")
+      if data != @[byte('h'), byte('e'), byte('l'), byte('l'),
+          byte('o'), byte('-'), byte('d'), byte('\n')]:
+        fail("read bytes")
+        ok = false
+      sc(scli.close(rh)).checkStatusOk("close r")
+      let rp = sc(scli.realpath(base)).requireNameFirst("realpath")
+      if rp != expandFilename(base):
+        fail("realpath: " & rp)
+        ok = false
+      sc(scli.rename(base / "f.txt", base / "g.txt")).checkStatusOk("rename")
+      discard sc(scli.lstat(base / "g.txt")).requireAttrs("lstat")
+      sc(scli.symlink(base / "g.txt", base / "l")).checkStatusOk("symlink")
+      let tgt = sc(scli.readlink(base / "l")).requireNameFirst("readlink")
+      if tgt != base / "g.txt":
+        fail("readlink: " & tgt)
+        ok = false
+      let vfs = sc(scli.statvfs(base)).readStatvfsReply()
+      if vfs.namemax == 0 or vfs.bsize == 0:
+        fail("statvfs zeros")
+        ok = false
+      let lim = sc(scli.limits()).readLimitsReply()
+      if lim.maxWriteLen == 0 or lim.maxReadLen == 0:
+        fail("limits zeros")
+        ok = false
+      let fh = sc(scli.openFile(base / "g.txt",
+        OpenRead)).requireHandle("open fstatvfs")
+      discard sc(scli.fstatvfs(fh)).readStatvfsReply()
+      sc(scli.close(fh)).checkStatusOk("close fh")
+      sc(scli.posixRename(base / "g.txt",
+        base / "h.txt")).checkStatusOk("posix-rename")
+      let ug = sc(scli.usersGroupsById(@[0'u32], @[])).readUsersGroupsReply()
+      if ug.users != @["root"]:
+        fail("users-groups: " & $ug.users)
+        ok = false
+      if sc(scli.homeDirectory("")).requireNameFirst(
+          "home-directory").len == 0:
+        fail("home-directory empty")
+        ok = false
+      if sc(scli.expandPath(".")).requireNameFirst("expand-path").len == 0:
+        fail("expand-path empty")
+        ok = false
+      # server-to-server copy on one connection
+      let chr = sc(scli.openFile(base / "h.txt",
+        OpenRead)).requireHandle("open copy-src")
+      let chw = sc(scli.openFile(base / "c2.txt",
+        OpenWrite or OpenCreat or OpenTrunc)).requireHandle("open copy-dst")
+      sc(scli.copyData(chr, 0, 8, chw, 0)).checkStatusOk("copy-data")
+      sc(scli.close(chr)).checkStatusOk("close copy-src")
+      sc(scli.close(chw)).checkStatusOk("close copy-dst")
+      let copied = sc(scli.openFile(base / "c2.txt",
+        OpenRead)).requireHandle("open copied")
+      let cdata = sc(scli.read(copied, 0, 64)).requireData("read copied")
+      if cdata != @[byte('h'), byte('e'), byte('l'), byte('l'),
+          byte('o'), byte('-'), byte('d'), byte('\n')]:
+        fail("copy-data bytes")
+        ok = false
+      sc(scli.close(copied)).checkStatusOk("close copied")
+      sc(scli.remove(base / "c2.txt")).checkStatusOk("rm c2")
+      sc(scli.remove(base / "h.txt")).checkStatusOk("rm h")
+      sc(scli.remove(base / "l")).checkStatusOk("rm link")
+      sc(scli.rmdir(base)).checkStatusOk("rmdir")
+      cm.sendEof(schId)
+      cm.sendClose(schId)
+      for q in cm.takeOutbox():
+        cli.sendRaw(q)
+      for _ in 0 ..< 200:
+        cli.poll(25)
+        if gotClosed:
+          break
+  except ValueError as e:
+    fail("driver: " & e.msg)
+    ok = false
+  except SftpError as e:
+    fail("sftp: code=" & $e.code & " " & e.msg)
+    ok = false
+  except CatchableError as e:
+    fail("unexpected: " & e.msg)
+    ok = false
+  try:
+    cli.close()
+  except CatchableError:
+    discard
+  if dirExists(base):
+    try:
+      removeDir(base)
+    except CatchableError:
+      discard
+  result = ok and authed and not subFailed
+  if not result:
+    echo "INTEROP DIAG D: ok=", ok, " authed=", authed,
+      " subFailed=", subFailed, " diags=", diags
+
+test "D: our sftp client round trips on system sshd":
+  if not (haveTool("sshd") and haveTool("ssh-keygen")):
+    skip()
+  check runOurSftpClientOnSshd()

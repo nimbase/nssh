@@ -63,6 +63,11 @@ proc withServer(root: string,
   var v = decode(s.takeSftpOutbox()[0])
   check v.typ == SshFxpVersion
   check v.r.readUint32() == 3
+  # VERSION now carries OpenSSH extension announcements (PROTOCOL §4.2):
+  # drain name/version pairs, then require exhaustion.
+  while not v.r.isExhausted():
+    discard v.r.readStringStr()
+    discard v.r.readStringStr()
   check v.r.isExhausted()
   body(s)
   check s.takeSftpOutbox().len == 0
@@ -256,7 +261,8 @@ test "oversize length prefix raises":
 test "unknown packet type replies OP_UNSUPPORTED":
   let root = tmpRoot()
   withServer(root, proc(s: var SftpServer) {.closure.} =
-    s.sftpFeed(pkt(200'u8, 7))
+    # 250 is unassigned (200/201 are EXTENDED/EXTENDED_REPLY now).
+    s.sftpFeed(pkt(250'u8, 7))
     check readStatus(decode(s.takeSftpOutbox()[0])) == FxOpUnsupported
   )
   removeDir(root)

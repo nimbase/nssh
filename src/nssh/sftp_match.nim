@@ -34,6 +34,7 @@ type
     umask*: uint32
     startDir*: string
     denyTypes*: set[byte] ## request types rejected as OpUnsupported
+    denyExtensions*: seq[string] ## extension names rejected as OpUnsupported
 
 proc defaultMatchRule*(): MatchRule =
   MatchRule(umask: 0o022'u32, startDir: "/")
@@ -120,6 +121,7 @@ proc serverFor*(rule: MatchRule, id: Identity,
   ## Convenience: matched rule straight to a running SFTP server.
   result = initSftpServer(backendFor(rule, id), maxVersion)
   result.denyTypes = rule.denyTypes
+  result.denyExtensions = rule.denyExtensions
 
 # ── resolvers ─────────────────────────────────────────────────────────────────
 

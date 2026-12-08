@@ -59,7 +59,11 @@ Unknown message types get proper `UNIMPLEMENTED` replies.
 - MACs: `hmac-sha2-256`, `hmac-sha2-512`, ETM variants of both (CTR ciphers; AEAD ciphers need no separate MAC)
 - Auth: `none`, `publickey` (`ssh-ed25519`), `password`
 - Channels: `session` with `exec`, `shell`, `env`, `pty-req`, `window-change`, `signal`, `subsystem`, data, EOF/close, `exit-status`/`exit-signal`
-- SFTP: server, protocol v3 (the version OpenSSH speaks); no client yet
+- SFTP: server and client, protocol v3 (the version OpenSSH speaks) plus
+  OpenSSH extensions (`posix-rename`, `statvfs`/`fstatvfs`, `hardlink`,
+  `fsync`, `lsetstat`, `limits`, `expand-path`, `copy-data`,
+  `home-directory`, `users-groups-by-id`); sync, ThreadPool-async and
+  `IoStream` streaming transfers
 - Compression: `none`
 
 Deliberately missing: legacy ciphers and MACs, RSA/ECDSA host keys,
@@ -517,15 +521,25 @@ gracefully when OpenSSH is missing. `examples/sftp_loopback.nim` and
 - [x] User and group Match rules with root expansion, read-only flag, and umask
 - [x] ATTRS responses carry full st_mode type bits (OpenSSH interop fix)
 - [x] EOF half-close handshake answered (RFC 4254 section 5.3)
+- [x] SFTP client (`sftp_client`: builders for every op, decoded responses,
+  sync `uploadFile`/`downloadFile`, `StreamUploader` pipelining)
+- [x] Id-matched responses (`expectResponse`/`packetId`), `SftpError`
+  instead of asserts, one-shot helpers (`statPath`, `listDir`, `readAll`,
+  `negotiateLimits` with chunk clamping, `users-groups-by-id` decoder)
+- [x] OpenSSH extensions: posix-rename, statvfs/fstatvfs (full 11-field),
+  hardlink, fsync, lsetstat, limits, expand-path, copy-data,
+  home-directory, users-groups-by-id (advertised in VERSION, `denyExtensions`)
+- [x] Async server dispatch (`sftp_async`: ThreadPool workers + postToLoop,
+  one op at a time per connection) and async file-chunk helpers
+- [x] SYMLINK wire order follows OpenSSH (target then link, PROTOCOL §4.1)
 - [ ] SFTP v4 to v6 as negotiated deltas
-- [ ] OpenSSH extensions: posix-rename, statvfs, hardlink, fsync, lsetstat, limits, home-directory
 
 ### Wiring, tests, and releases
 
 - [x] Client and server with owned event loops (poll/run/close)
 - [x] Typed algorithm offers with forcing for constrained peers and tests
-- [x] 15 test suites covering handshake, ciphers, auth, channels, rekeying, keepalive, SFTP, and Match rules
-- [x] OpenSSH interop both ways: system ssh against our server, our client against sshd, system sftp against our server
+- [x] 17 test suites covering handshake, ciphers, auth, channels, rekeying, keepalive, SFTP, SFTP client/extensions, and Match rules
+- [x] OpenSSH interop both ways: system ssh against our server, our client against sshd, system sftp against our server, our sftp client against sftp-server
 - [x] Offline loopback examples for exec and sftp (no sockets), plus an SFTP throughput bench
 - [x] README with working examples, CHANGELOG, LICENSE
 - [x] Memory-flat bulk transfer: bounded send stash, window re-grant, single-buffer CTR crypto, SFTP throughput bench

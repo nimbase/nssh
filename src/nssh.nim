@@ -8,6 +8,8 @@ import nssh/knownhosts
 import nssh/auth
 import nssh/channel
 import nssh/sftp
+import nssh/sftp_client
+import nssh/sftp_async
 import nssh/sftp_match
 import nssh/wire
 import nssh/client
@@ -23,6 +25,8 @@ export knownhosts
 export auth
 export channel
 export sftp
+export sftp_client
+export sftp_async
 export sftp_match
 export wire
 export client

@@ -1,5 +1,6 @@
 # SFTP file transfer subsystem, server side (draft-ietf-secsh-filexfer-02,
-# protocol version 3 — the version OpenSSH implements).
+# protocol version 3 — the version OpenSSH implements, plus OpenSSH
+# extensions from PROTOCOL 4.x).
 #
 # Same outbox style as session/auth/channel: feed channel DATA bytes,
 # take complete SFTP response packets, send them with `mux.sendData`.
@@ -9,6 +10,8 @@
 # Filesystem access goes through the `SftpBackend` concept below. Apps
 # plug any backend (the `OsBackend` here serves a sandboxed root from
 # the local disk); user/group Match rules live one layer up.
+#
+# The client lives in `nssh/sftp_client`; shared codec/types stay here.
 
 import std/os
 import std/algorithm
@@ -48,11 +51,27 @@ const
   SshFxpRename* = 18'u8
   SshFxpReadlink* = 19'u8
   SshFxpSymlink* = 20'u8
+  SshFxpExtended* = 200'u8
+  SshFxpExtendedReply* = 201'u8
   SshFxpStatus* = 101'u8
   SshFxpHandle* = 102'u8
   SshFxpData* = 103'u8
   SshFxpName* = 104'u8
   SshFxpAttrs* = 105'u8
+
+  # OpenSSH extensions (PROTOCOL §4). Advertised in VERSION with the
+  # given version string.
+  ExtPosixRename* = "posix-rename@openssh.com"
+  ExtStatvfs* = "statvfs@openssh.com"
+  ExtFstatvfs* = "fstatvfs@openssh.com"
+  ExtHardlink* = "hardlink@openssh.com"
+  ExtFsync* = "fsync@openssh.com"
+  ExtLsetstat* = "lsetstat@openssh.com"
+  ExtLimits* = "limits@openssh.com"
+  ExtExpandPath* = "expand-path@openssh.com"
+  ExtCopyData* = "copy-data"
+  ExtHomeDirectory* = "home-directory"
+  ExtUsersGroupsById* = "users-groups-by-id@openssh.com"
 
   # Status codes (filexfer-02 §7).
   FxOk* = 0'u32
@@ -84,6 +103,10 @@ const
   MaxSftpRead* = 262144   ## cap on a single READ length.
   ReaddirChunk* = 64      ## NAME entries per READDIR response.
 
+  # statvfs flag bits (PROTOCOL §4.4).
+  StatvfsRdonly* = 0x1'u64
+  StatvfsNosuid* = 0x2'u64
+
 type
   SftpAttrs* = object
     ## File attributes; `mask` says which fields are valid (ATTRS flags).
@@ -100,7 +123,28 @@ type
     longname*: string
     attrs*: SftpAttrs
 
-proc sftpError(code: uint32, msg: string): ref SftpError =
+  SftpStatvfs* = object
+    ## Full statvfs reply (PROTOCOL §4.4): 11 uint64 fields.
+    bsize*: uint64
+    frsize*: uint64
+    blocks*: uint64
+    bfree*: uint64
+    bavail*: uint64
+    files*: uint64
+    ffree*: uint64
+    favail*: uint64
+    fsid*: uint64
+    flag*: uint64
+    namemax*: uint64
+
+  SftpLimits* = object
+    ## limits@openssh.com reply (PROTOCOL §4.8). Zero = no enforced limit.
+    maxPacketLen*: uint64
+    maxReadLen*: uint64
+    maxWriteLen*: uint64
+    maxOpenHandles*: uint64
+
+proc sftpError*(code: uint32, msg: string): ref SftpError =
   var e = newException(SftpError, msg)
   e.code = code
   result = e
@@ -154,6 +198,52 @@ proc formatLongname*(name: string, a: SftpAttrs): string =
     ps[i] = if ((perms shr (8 - i)) and 1) != 0: rwx[i] else: '-'
   result = $kind & ps & " 1 " & $a.uid & " " & $a.gid & " " &
     $a.size & " " & name
+
+proc readStatvfs*(r: var Reader): SftpStatvfs =
+  ## Parse an EXTENDED_REPLY body for statvfs/fstatvfs (11 uint64).
+  result.bsize = r.readUint64()
+  result.frsize = r.readUint64()
+  result.blocks = r.readUint64()
+  result.bfree = r.readUint64()
+  result.bavail = r.readUint64()
+  result.files = r.readUint64()
+  result.ffree = r.readUint64()
+  result.favail = r.readUint64()
+  result.fsid = r.readUint64()
+  result.flag = r.readUint64()
+  result.namemax = r.readUint64()
+
+proc writeStatvfs*(w: var Writer, v: SftpStatvfs) =
+  w.writeUint64(v.bsize)
+  w.writeUint64(v.frsize)
+  w.writeUint64(v.blocks)
+  w.writeUint64(v.bfree)
+  w.writeUint64(v.bavail)
+  w.writeUint64(v.files)
+  w.writeUint64(v.ffree)
+  w.writeUint64(v.favail)
+  w.writeUint64(v.fsid)
+  w.writeUint64(v.flag)
+  w.writeUint64(v.namemax)
+
+proc readLimits*(r: var Reader): SftpLimits =
+  result.maxPacketLen = r.readUint64()
+  result.maxReadLen = r.readUint64()
+  result.maxWriteLen = r.readUint64()
+  result.maxOpenHandles = r.readUint64()
+
+proc writeLimits*(w: var Writer, l: SftpLimits) =
+  w.writeUint64(l.maxPacketLen)
+  w.writeUint64(l.maxReadLen)
+  w.writeUint64(l.maxWriteLen)
+  w.writeUint64(l.maxOpenHandles)
+
+proc defaultLimits*(): SftpLimits =
+  ## Server-advertised limits matching our caps (PROTOCOL §4.8).
+  SftpLimits(maxPacketLen: uint64(MaxSftpPacket + 4),
+    maxReadLen: uint64(MaxSftpRead),
+    maxWriteLen: uint64(MaxSftpRead),
+    maxOpenHandles: 256)
 
 # ── Backend concept ───────────────────────────────────────────────────────────
 
@@ -220,6 +310,42 @@ method readlink*(b: SftpBackend, path: string): string {.base.} =
 
 method symlink*(b: SftpBackend, linkpath, targetpath: string) {.base.} =
   raise sftpError(FxOpUnsupported, "symlink not implemented")
+
+method posixRename*(b: SftpBackend, oldpath, newpath: string) {.base.} =
+  ## POSIX rename(oldpath, newpath), atomic replace (PROTOCOL §4.3).
+  ## Default: same as rename; backends with weaker rename override both.
+  b.rename(oldpath, newpath)
+
+method hardlink*(b: SftpBackend, oldpath, newpath: string) {.base.} =
+  raise sftpError(FxOpUnsupported, "hardlink not implemented")
+
+method fsync*(b: SftpBackend, handle: string) {.base.} =
+  raise sftpError(FxOpUnsupported, "fsync not implemented")
+
+method statvfs*(b: SftpBackend, path: string): SftpStatvfs {.base.} =
+  raise sftpError(FxOpUnsupported, "statvfs not implemented")
+
+method fstatvfs*(b: SftpBackend, handle: string): SftpStatvfs {.base.} =
+  raise sftpError(FxOpUnsupported, "fstatvfs not implemented")
+
+method lsetstat*(b: SftpBackend, path: string, attrs: SftpAttrs) {.base.} =
+  raise sftpError(FxOpUnsupported, "lsetstat not implemented")
+
+method expandPath*(b: SftpBackend, path: string): string {.base.} =
+  ## expand-path@openssh.com (PROTOCOL §4.9): tilde + canonicalize.
+  ## Default: realpath; OsBackend overrides tilde handling.
+  b.realpath(path)
+
+method homeDirectory*(b: SftpBackend, user: string): string {.base.} =
+  raise sftpError(FxOpUnsupported, "home-directory not implemented")
+
+method copyData*(b: SftpBackend, fromHandle: string, fromOff: uint64,
+    dataLen: uint64, toHandle: string, toOff: uint64) {.base.} =
+  raise sftpError(FxOpUnsupported, "copy-data not implemented")
+
+method usersGroupsById*(b: SftpBackend, uids: seq[uint32],
+    gids: seq[uint32]): tuple[users, groups: seq[string]] {.base.} =
+  raise sftpError(FxOpUnsupported, "users-groups-by-id not implemented")
 
 # ── OS backend (sandboxed root) ──────────────────────────────────────────────
 
@@ -632,8 +758,10 @@ method readdir*(b: OsBackend, handle: string): seq[SftpName] =
 
 method remove*(b: OsBackend, path: string) =
   # removeFile takes the link itself, so address it unresolved.
+  # symlinkExists covers dangling links (absolute virtual targets
+  # never exist on the real FS, but the link itself is removable).
   let full = b.resolveConfined(path, followFinal = false)
-  if not fileExists(full):
+  if not fileExists(full) and not symlinkExists(full):
     raise sftpError(FxNoSuchFile, "no such file: " & path)
   try:
     removeFile(full)
@@ -701,6 +829,189 @@ method symlink*(b: OsBackend, linkpath, targetpath: string) =
     createSymlink(targetpath, full)
   except CatchableError as e:
     raise sftpError(FxPermissionDenied, "symlink failed: " & e.msg)
+
+method posixRename*(b: OsBackend, oldpath, newpath: string) =
+  # POSIX rename: atomic replace via moveFile; same confinement as rename.
+  b.rename(oldpath, newpath)
+
+method hardlink*(b: OsBackend, oldpath, newpath: string) =
+  let src = b.resolveConfined(oldpath)
+  let dst = b.resolveConfined(newpath, followFinal = false)
+  if dirExists(src):
+    raise sftpError(FxFailure, "hardlink on directory")
+  try:
+    createDir(dst.parentDir)
+    createHardlink(src, dst)
+  except CatchableError as e:
+    raise sftpError(FxPermissionDenied, "hardlink failed: " & e.msg)
+
+method fsync*(b: OsBackend, handle: string) =
+  if handle notin b.files:
+    raise sftpError(FxFailure, "unknown handle")
+  try:
+    b.files[handle].fh.flushFile()
+    when defined(posix):
+      discard fsync(b.files[handle].fh.getFileHandle())
+  except CatchableError as e:
+    raise sftpError(FxFailure, "fsync failed: " & e.msg)
+
+proc statvfsForPath(diskPath: string): SftpStatvfs =
+  ## Best-effort statvfs; falls back to zeros when the OS call is missing.
+  when defined(posix):
+    var st: Statvfs
+    when compiles(statvfs(diskPath.cstring, st)):
+      if statvfs(diskPath.cstring, st) == 0:
+        return SftpStatvfs(bsize: uint64(st.f_bsize),
+          frsize: uint64(st.f_frsize), blocks: uint64(st.f_blocks),
+          bfree: uint64(st.f_bfree), bavail: uint64(st.f_bavail),
+          files: uint64(st.f_files), ffree: uint64(st.f_ffree),
+          favail: uint64(st.f_favail), fsid: 0, flag: 0,
+          namemax: uint64(st.f_namemax))
+    elif compiles(statfs(diskPath.cstring, st)):
+      discard
+  # Portable fallback: report block size + namemax only.
+  SftpStatvfs(bsize: 4096, frsize: 4096, namemax: 255)
+
+method statvfs*(b: OsBackend, path: string): SftpStatvfs =
+  let full = b.resolveConfined(path)
+  if not fileExists(full) and not dirExists(full):
+    raise sftpError(FxNoSuchFile, "no such file: " & path)
+  var v = statvfsForPath(full)
+  when defined(posix):
+    # f_flag: read-only bit from access check.
+    try:
+      if access(full.cstring, W_OK) != 0:
+        v.flag = v.flag or StatvfsRdonly
+    except CatchableError:
+      discard
+  result = v
+
+method fstatvfs*(b: OsBackend, handle: string): SftpStatvfs =
+  if handle in b.files:
+    return statvfsForPath(b.files[handle].path)
+  if handle in b.dirs:
+    return statvfsForPath(b.dirs[handle].path)
+  raise sftpError(FxFailure, "unknown handle")
+
+method lsetstat*(b: OsBackend, path: string, attrs: SftpAttrs) =
+  # lsetstat must not follow the trailing link: confine without following,
+  # then apply size/perms/times to the link itself where the OS allows.
+  let full = b.resolveConfined(path, followFinal = false)
+  if not fileExists(full) and not dirExists(full) and
+      not symlinkExists(full):
+    raise sftpError(FxNoSuchFile, "no such file: " & path)
+  when defined(posix):
+    if (attrs.mask and AttrPermissions) != 0:
+      # fchmodat/lchmod is not portable; chmod on a symlink follows it on
+      # Linux, so only attempt when the target is not a link.
+      if not symlinkExists(full) or fileExists(full):
+        discard chmod(full.cstring, Mode(attrs.permissions and 0o7777'u32))
+    if (attrs.mask and AttrAcmodtime) != 0:
+      when defined(linux):
+        var tv: array[2, Timeval]
+        tv[0].tv_sec = posix.Time(attrs.atime)
+        tv[1].tv_sec = posix.Time(attrs.mtime)
+        discard lutimes(full.cstring, addr tv[0])
+      else:
+        # macOS/BSD lack lutimes in Nim's posix wrapper: only set times
+        # when the path is not itself a symlink (utimes follows links).
+        if not symlinkExists(full):
+          try:
+            setLastModificationTime(full, fromUnix(int64(attrs.mtime)))
+          except CatchableError:
+            discard
+    if (attrs.mask and AttrSize) != 0:
+      if not symlinkExists(full):
+        applySetstat(full, attrs)
+  else:
+    if (attrs.mask and AttrSize) != 0 and not symlinkExists(full):
+      applySetstat(full, attrs)
+
+method expandPath*(b: OsBackend, path: string): string =
+  # Tilde expansion against startDir/root, then canonicalize.
+  var p = path
+  if p == "~" or p.startsWith("~/"):
+    p = "/" & p[1 ..^ 1]
+  elif p.startsWith("~"):
+    # ~user/... : only our own home (the served root) is known.
+    let slash = p.find('/')
+    let rest =
+      if slash < 0: ""
+      else: p[slash ..^ 1]
+    p = "/" & rest.strip(chars = {'/'})
+    if p.len == 0:
+      p = "/"
+  result = b.realpath(p)
+
+method homeDirectory*(b: OsBackend, user: string): string =
+  # Only the served root is known; empty or matching user maps to "/".
+  # Unknown users are declined per PROTOCOL (STATUS failure).
+  if user.len == 0:
+    return "/"
+  raise sftpError(FxNoSuchFile, "unknown user: " & user)
+
+method copyData*(b: OsBackend, fromHandle: string, fromOff: uint64,
+    dataLen: uint64, toHandle: string, toOff: uint64) =
+  if fromHandle == toHandle:
+    raise sftpError(FxFailure, "copy-data on same handle")
+  if fromHandle notin b.files or toHandle notin b.files:
+    raise sftpError(FxFailure, "unknown handle")
+  let src = b.files[fromHandle]
+  let dst = b.files[toHandle]
+  if not src.readable or not dst.writable:
+    raise sftpError(FxPermissionDenied, "bad handle mode for copy")
+  var remaining = dataLen
+  var roff = int64(fromOff)
+  var woff = int64(toOff)
+  const Chunk = 65536
+  var buf = newSeq[byte](Chunk)
+  if dataLen == 0:
+    # Until EOF.
+    src.fh.setFilePos(roff)
+    dst.fh.setFilePos(woff)
+    while true:
+      let n = src.fh.readBytes(buf, 0, Chunk)
+      if n == 0:
+        break
+      var pos = 0
+      while pos < n:
+        let w = dst.fh.writeBytes(buf, pos, n - pos)
+        if w <= 0:
+          raise sftpError(FxFailure, "short write in copy-data")
+        pos += w
+    return
+  while remaining > 0:
+    let n = min(remaining, uint64(Chunk))
+    src.fh.setFilePos(roff)
+    let got = src.fh.readBytes(buf, 0, int(n))
+    if got == 0:
+      break # EOF before len: stop, like a short READ series
+    dst.fh.setFilePos(woff)
+    var pos = 0
+    while pos < got:
+      let w = dst.fh.writeBytes(buf, pos, got - pos)
+      if w <= 0:
+        raise sftpError(FxFailure, "short write in copy-data")
+      pos += w
+    roff += int64(got)
+    woff += int64(got)
+    remaining -= uint64(got)
+
+method usersGroupsById*(b: OsBackend, uids: seq[uint32],
+    gids: seq[uint32]): tuple[users, groups: seq[string]] =
+  var users: seq[string] = @[]
+  var groups: seq[string] = @[]
+  when defined(posix):
+    for u in uids:
+      let pw = getpwuid(Uid(u))
+      users.add(if pw == nil: "" else: $pw.pw_name)
+    for g in gids:
+      let gr = getgrgid(Gid(g))
+      groups.add(if gr == nil: "" else: $gr.gr_name)
+  else:
+    users = newSeq[string](uids.len)
+    groups = newSeq[string](gids.len)
+  (users, groups)
 
 # ── Read-only wrapper (role enforcement) ─────────────────────────────────────
 
@@ -774,6 +1085,38 @@ method readlink*(b: ReadOnlyBackend, path: string): string =
 method symlink*(b: ReadOnlyBackend, linkpath, targetpath: string) =
   raise sftpError(FxPermissionDenied, "read-only filesystem")
 
+method posixRename*(b: ReadOnlyBackend, oldpath, newpath: string) =
+  raise sftpError(FxPermissionDenied, "read-only filesystem")
+
+method hardlink*(b: ReadOnlyBackend, oldpath, newpath: string) =
+  raise sftpError(FxPermissionDenied, "read-only filesystem")
+
+method fsync*(b: ReadOnlyBackend, handle: string) =
+  raise sftpError(FxPermissionDenied, "read-only filesystem")
+
+method statvfs*(b: ReadOnlyBackend, path: string): SftpStatvfs =
+  b.inner.statvfs(path)
+
+method fstatvfs*(b: ReadOnlyBackend, handle: string): SftpStatvfs =
+  b.inner.fstatvfs(handle)
+
+method lsetstat*(b: ReadOnlyBackend, path: string, attrs: SftpAttrs) =
+  raise sftpError(FxPermissionDenied, "read-only filesystem")
+
+method expandPath*(b: ReadOnlyBackend, path: string): string =
+  b.inner.expandPath(path)
+
+method homeDirectory*(b: ReadOnlyBackend, user: string): string =
+  b.inner.homeDirectory(user)
+
+method copyData*(b: ReadOnlyBackend, fromHandle: string, fromOff: uint64,
+    dataLen: uint64, toHandle: string, toOff: uint64) =
+  raise sftpError(FxPermissionDenied, "read-only filesystem")
+
+method usersGroupsById*(b: ReadOnlyBackend, uids: seq[uint32],
+    gids: seq[uint32]): tuple[users, groups: seq[string]] =
+  b.inner.usersGroupsById(uids, gids)
+
 # ── Server ────────────────────────────────────────────────────────────────────
 
 type
@@ -784,6 +1127,7 @@ type
     maxVersion*: uint32
     version*: uint32 ## negotiated version, 0 until INIT
     denyTypes*: set[byte] ## request types rejected as OpUnsupported
+    denyExtensions*: seq[string] ## extension names rejected as OpUnsupported
     buf*: seq[byte]
     outbox*: seq[seq[byte]]
 
@@ -847,6 +1191,43 @@ proc buildAttrsResp(id: uint32, a: SftpAttrs): seq[byte] =
   w.patchUint32At(at, uint32(w.len() - 4))
   result = w.toBytes()
 
+proc buildExtendedReply*(id: uint32, body: proc(w: var Writer) {.closure.} = nil): seq[byte] =
+  ## EXTENDED_REPLY packet builder (shared with the client for tests).
+  var w = initWriter()
+  let at = w.reserve(4)
+  w.writeByte(SshFxpExtendedReply)
+  w.writeUint32(id)
+  if body != nil:
+    body(w)
+  w.patchUint32At(at, uint32(w.len() - 4))
+  result = w.toBytes()
+
+proc buildExtended*(id: uint32, ext: string,
+    body: proc(w: var Writer) {.closure.} = nil): seq[byte] =
+  ## EXTENDED request builder (shared with the client).
+  var w = initWriter()
+  let at = w.reserve(4)
+  w.writeByte(SshFxpExtended)
+  w.writeUint32(id)
+  w.writeString(ext)
+  if body != nil:
+    body(w)
+  w.patchUint32At(at, uint32(w.len() - 4))
+  result = w.toBytes()
+
+proc advertisedExtensions*(s: SftpServer): seq[(string, string)] =
+  ## Extensions this server claims in VERSION (PROTOCOL §4.2).
+  ## denyExtensions removes entries (like sftp-server -P).
+  var all: seq[(string, string)] = @[
+    (ExtPosixRename, "1"), (ExtStatvfs, "2"), (ExtFstatvfs, "2"),
+    (ExtHardlink, "1"), (ExtFsync, "1"), (ExtLsetstat, "1"),
+    (ExtLimits, "1"), (ExtExpandPath, "1"), (ExtCopyData, "1"),
+    (ExtHomeDirectory, "1"), (ExtUsersGroupsById, "1"),
+  ]
+  for (name, ver) in all:
+    if name notin s.denyExtensions:
+      result.add((name, ver))
+
 proc dispatch(s: var SftpServer, typ: byte, payload: openArray[byte]) =
   ## Handle one complete SFTP packet body (type byte + payload, length
   ## prefix already stripped). Appends exactly one response packet.
@@ -859,6 +1240,9 @@ proc dispatch(s: var SftpServer, typ: byte, payload: openArray[byte]) =
     let at = w.reserve(4)
     w.writeByte(SshFxpVersion)
     w.writeUint32(s.version)
+    for (name, ver) in s.advertisedExtensions():
+      w.writeString(name)
+      w.writeString(ver)
     w.patchUint32At(at, uint32(w.len() - 4))
     s.outbox.add(w.toBytes())
     return
@@ -998,14 +1382,138 @@ proc dispatch(s: var SftpServer, typ: byte, payload: openArray[byte]) =
       s.outbox.add(buildName(id, [SftpName(filename: target,
         longname: target, attrs: SftpAttrs())]))
     of SshFxpSymlink:
-      # Wire order is linkpath then targetpath (filexfer-02 §6.10 has
-      # them backwards; OpenBSD sftp-server uses linkpath first).
-      let linkpath = r.readStringStr()
+      # OpenSSH order is targetpath then linkpath (PROTOCOL §4.1): the
+      # filexfer-02 text has them backwards and is not followed.
       let targetpath = r.readStringStr()
+      let linkpath = r.readStringStr()
       if not r.isExhausted():
         raise sftpError(FxBadMessage, "SYMLINK trailing bytes")
       s.backend.symlink(linkpath, targetpath)
       s.outbox.add(buildStatus(id, FxOk, "Ok"))
+    of SshFxpExtended:
+      let ext = r.readStringStr()
+      if ext in s.denyExtensions:
+        raise sftpError(FxOpUnsupported, "Extension denied: " & ext)
+      if ext == ExtPosixRename:
+        let oldpath = r.readStringStr()
+        let newpath = r.readStringStr()
+        if not r.isExhausted():
+          raise sftpError(FxBadMessage, "posix-rename trailing bytes")
+        s.backend.posixRename(oldpath, newpath)
+        s.outbox.add(buildStatus(id, FxOk, "Ok"))
+      elif ext == ExtStatvfs:
+        let path = r.readStringStr()
+        if not r.isExhausted():
+          raise sftpError(FxBadMessage, "statvfs trailing bytes")
+        let v = s.backend.statvfs(path)
+        s.outbox.add(buildExtendedReply(id,
+          proc(w: var Writer) {.closure.} = w.writeStatvfs(v)))
+      elif ext == ExtFstatvfs:
+        let handle = r.readStringStr()
+        if not r.isExhausted():
+          raise sftpError(FxBadMessage, "fstatvfs trailing bytes")
+        let v = s.backend.fstatvfs(handle)
+        s.outbox.add(buildExtendedReply(id,
+          proc(w: var Writer) {.closure.} = w.writeStatvfs(v)))
+      elif ext == ExtHardlink:
+        let oldpath = r.readStringStr()
+        let newpath = r.readStringStr()
+        if not r.isExhausted():
+          raise sftpError(FxBadMessage, "hardlink trailing bytes")
+        s.backend.hardlink(oldpath, newpath)
+        s.outbox.add(buildStatus(id, FxOk, "Ok"))
+      elif ext == ExtFsync:
+        let handle = r.readStringStr()
+        if not r.isExhausted():
+          raise sftpError(FxBadMessage, "fsync trailing bytes")
+        s.backend.fsync(handle)
+        s.outbox.add(buildStatus(id, FxOk, "Ok"))
+      elif ext == ExtLsetstat:
+        let path = r.readStringStr()
+        let attrs = r.readAttrs()
+        if not r.isExhausted():
+          raise sftpError(FxBadMessage, "lsetstat trailing bytes")
+        s.backend.lsetstat(path, attrs)
+        s.outbox.add(buildStatus(id, FxOk, "Ok"))
+      elif ext == ExtLimits:
+        if not r.isExhausted():
+          raise sftpError(FxBadMessage, "limits trailing bytes")
+        let l = defaultLimits()
+        s.outbox.add(buildExtendedReply(id,
+          proc(w: var Writer) {.closure.} = w.writeLimits(l)))
+      elif ext == ExtExpandPath:
+        let path = r.readStringStr()
+        if not r.isExhausted():
+          raise sftpError(FxBadMessage, "expand-path trailing bytes")
+        let resolved = s.backend.expandPath(path)
+        let a =
+          try:
+            s.backend.stat(resolved)
+          except SftpError:
+            SftpAttrs()
+        s.outbox.add(buildName(id, [SftpName(filename: resolved,
+          longname: resolved, attrs: a)]))
+      elif ext == ExtHomeDirectory:
+        let user = r.readStringStr()
+        if not r.isExhausted():
+          raise sftpError(FxBadMessage, "home-directory trailing bytes")
+        let home = s.backend.homeDirectory(user)
+        let a =
+          try:
+            s.backend.stat(home)
+          except SftpError:
+            SftpAttrs()
+        s.outbox.add(buildName(id, [SftpName(filename: home,
+          longname: home, attrs: a)]))
+      elif ext == ExtCopyData:
+        let fromH = r.readStringStr()
+        let fromOff = r.readUint64()
+        let dataLen = r.readUint64()
+        let toH = r.readStringStr()
+        let toOff = r.readUint64()
+        if not r.isExhausted():
+          raise sftpError(FxBadMessage, "copy-data trailing bytes")
+        s.backend.copyData(fromH, fromOff, dataLen, toH, toOff)
+        s.outbox.add(buildStatus(id, FxOk, "Ok"))
+      elif ext == ExtUsersGroupsById:
+        # Wire: uint32 uid-count, uids..., uint32 gid-count, gids... as
+        # raw uint32 lists? OpenSSH uses string-packed lists; accept both:
+        # try string form first, fall back to raw u32 sequence.
+        var uids: seq[uint32] = @[]
+        var gids: seq[uint32] = @[]
+        if not r.isExhausted():
+          # String-packed form: two strings each holding concatenated u32s.
+          try:
+            var r2 = r
+            let us = r2.readString()
+            let gs = r2.readString()
+            if r2.isExhausted() and us.len mod 4 == 0 and gs.len mod 4 == 0:
+              var rr = initReader(us)
+              while not rr.isExhausted():
+                uids.add(rr.readUint32())
+              rr = initReader(gs)
+              while not rr.isExhausted():
+                gids.add(rr.readUint32())
+              r = r2
+            else:
+              raise sftpError(FxBadMessage, "users-groups-by-id framing")
+          except SshCodecError:
+            raise sftpError(FxBadMessage, "users-groups-by-id framing")
+        else:
+          raise sftpError(FxBadMessage, "users-groups-by-id missing args")
+        let (users, groups) = s.backend.usersGroupsById(uids, gids)
+        s.outbox.add(buildExtendedReply(id,
+          proc(w: var Writer) {.closure.} =
+            var uw = initWriter()
+            for u in users:
+              uw.writeString(u)
+            var gw = initWriter()
+            for g in groups:
+              gw.writeString(g)
+            w.writeString(uw.toBytes())
+            w.writeString(gw.toBytes())))
+      else:
+        s.outbox.add(buildStatus(id, FxOpUnsupported, "Unsupported extension: " & ext))
     else:
       s.outbox.add(buildStatus(id, FxOpUnsupported, "Unsupported packet"))
   except SftpError as e:
@@ -1043,3 +1551,13 @@ proc sftpFeed*(s: var SftpServer, data: openArray[byte]) =
     if left > 0:
       copyMem(addr s.buf[0], addr s.buf[total], left)
     s.buf.setLen(left)
+
+proc serveOne*(s: var SftpServer, typ: byte,
+    payload: openArray[byte]): seq[seq[byte]] =
+  ## Run one complete packet synchronously and return its response(s).
+  ## Used by the async server to execute dispatch on a worker thread:
+  ## the caller owns reassembly, this owns backend dispatch only.
+  let n = s.outbox.len
+  s.dispatch(typ, payload)
+  result = s.outbox[n ..^ 1]
+  s.outbox.setLen(n)
