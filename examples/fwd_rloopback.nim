@@ -129,7 +129,8 @@ proc pumpFwd() =
           if l.host == ev.fwdHost and
               (l.port == int(ev.fwdPort) or l.bound == int(ev.fwdPort)):
             l.closeListener()
-            sm.answerCancelTcpipForward(true)
+            if ev.wantReply:
+              sm.answerCancelTcpipForward(true)
       of cevOpened, cevOpenFailure, cevData, cevEof, cevClose:
         for l in listeners:
           if l.routeChannel(ev):

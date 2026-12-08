@@ -364,10 +364,15 @@ proc serveTcpipForward*(loop: Loop, mux: ptr ChannelMux, ev: ChanEvent,
     onBridge: proc(b: ForwardBridge) {.closure.},
     onError: proc(msg: string) {.closure.} = nil): ForwardListener =
   ## Handle one incoming tcpip-forward request: policy-check, then
-  ## listen. Denied (nil policy counts as deny-all) -> FAILURE.
-  ## Allowed -> `TcpServer.listen`; bind failure -> FAILURE. Success ->
-  ## SUCCESS with the bound port (equals the request except for port 0)
-  ## and a live listener. Accepted sockets open forwarded-tcpip toward
+  ## listen. Denied (nil policy counts as deny-all) -> FAILURE, except
+  ## fire-and-forget requests (wantReply=false) which get no reply at
+  ## all per RFC 4254 §4. A fire-and-forget port-0 allocation is
+  ## declined (reported via onError): without a reply the client could
+  ## never learn the bound port, so the forward would be unusable.
+  ## Allowed -> `TcpServer.listen`; bind failure -> FAILURE (onError
+  ## only, when no reply is wanted). Success -> SUCCESS with the bound
+  ## port (equals the request except for port 0), omitted entirely when
+  ## silent, and a live listener. Accepted sockets open forwarded-tcpip toward
   ## the client immediately; bytes arriving before the client confirms
   ## are buffered (bounded by MaxPendingSend) and replayed on confirm,
   ## and confirmed streams route through the listener's bridge tables
@@ -376,12 +381,11 @@ proc serveTcpipForward*(loop: Loop, mux: ptr ChannelMux, ev: ChanEvent,
   ## table with `closeListener` + `answerCancelTcpipForward`.
   let host = ev.fwdHost
   let port = int(ev.fwdPort)
-  if ev.wantReply == false:
-    # Fire-and-forget per RFC 4254 §4 is legal, but a forward with no
-    # confirmation leaves the client blind; decline to keep behavior
-    # predictable. (No reply is sent, per wantReply=false.)
+  let silent = not ev.wantReply
+  if silent and port == 0:
+    # Nowhere to report the allocation: decline without a reply.
     if onError != nil:
-      onError("tcpip-forward without reply not served")
+      onError("tcpip-forward without reply needs an explicit port")
     return nil
   var allowed = false
   if policy != nil:
@@ -391,8 +395,11 @@ proc serveTcpipForward*(loop: Loop, mux: ptr ChannelMux, ev: ChanEvent,
       if onError != nil:
         onError("forward policy: " & e.msg)
   if not allowed:
-    mux[].answerTcpipForward(false)
-    flush()
+    if not silent:
+      mux[].answerTcpipForward(false)
+      flush()
+    elif onError != nil:
+      onError("forward denied: " & host & ":" & $port)
     return nil
   var l = ForwardListener(mux: mux, host: host, port: port,
     flush: flush, onBridge: onBridge, onError: onError,
@@ -495,8 +502,9 @@ proc serveTcpipForward*(loop: Loop, mux: ptr ChannelMux, ev: ChanEvent,
   except CatchableError as e:
     if onError != nil:
       onError("forward listen " & host & ":" & $port & ": " & e.msg)
-    mux[].answerTcpipForward(false)
-    flush()
+    if not silent:
+      mux[].answerTcpipForward(false)
+      flush()
     return nil
   try:
     li.bound = boundTcpPort(li.tcp)
@@ -505,9 +513,11 @@ proc serveTcpipForward*(loop: Loop, mux: ptr ChannelMux, ev: ChanEvent,
       onError("forward bound port: " & e.msg)
     try: li.tcp.close()
     except CatchableError: discard
-    mux[].answerTcpipForward(false)
-    flush()
+    if not silent:
+      mux[].answerTcpipForward(false)
+      flush()
     return nil
-  mux[].answerTcpipForward(true, li.bound)
-  flush()
+  if not silent:
+    mux[].answerTcpipForward(true, li.bound)
+    flush()
   return li

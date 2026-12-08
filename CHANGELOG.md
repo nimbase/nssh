@@ -14,7 +14,11 @@
   `cevGlobalFail`. New tests (codec, listener lifecycle, full -R
   loopback with cancel) and interop cases F (system `ssh -R` through
   our listener) and G (our client requests -R from system sshd, incl.
-  cancel); `examples/fwd_rloopback.nim`. Interop notes: this sshd
+  cancel); `examples/fwd_rloopback.nim`. Fire-and-forget `tcpip-forward`
+  (wantReply=false) is served silently for explicit ports; port 0
+  without reply is declined (the allocation could never be reported),
+  and cancel answers only go out when a reply was asked (a stray
+  SUCCESS would corrupt the peer's next global request). Interop notes: this sshd
   answers explicit-port forwards with bare SUCCESS (client falls back
   to the requested port); `SO_REUSEPORT` lets a duplicate bind succeed,
   so duplicate forwards are the app's table to refuse.

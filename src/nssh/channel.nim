@@ -246,7 +246,9 @@ proc requestCancelTcpipForward*(m: var ChannelMux, address: string,
 proc answerTcpipForward*(m: var ChannelMux, ok: bool, boundPort = 0) =
   ## Server: answer a tcpip-forward request. On success with an
   ## allocated port (requested port 0), report the bound port in the
-  ## SUCCESS payload per RFC 4254 §7.1.
+  ## SUCCESS payload per RFC 4254 §7.1. Only call when the request had
+  ## wantReply=true: an unsolicited reply would be misattributed to the
+  ## peer's next global request (only one may be outstanding).
   var w = initWriter()
   if ok:
     w.writeByte(MsgRequestSuccess)
@@ -256,7 +258,9 @@ proc answerTcpipForward*(m: var ChannelMux, ok: bool, boundPort = 0) =
   m.outbox.add(w.toBytes())
 
 proc answerCancelTcpipForward*(m: var ChannelMux, ok: bool) =
-  ## Server: answer a cancel-tcpip-forward request (bare SUCCESS/FAILURE).
+  ## Server: answer a cancel-tcpip-forward request (bare
+  ## SUCCESS/FAILURE). Only call when the request had wantReply=true
+  ## (see answerTcpipForward).
   var w = initWriter()
   w.writeByte(if ok: MsgRequestSuccess else: MsgRequestFailure)
   m.outbox.add(w.toBytes())

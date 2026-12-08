@@ -423,6 +423,70 @@ test "serveTcpipForward denies without policy":
   check answered[0].kind == cevGlobalFail
   loop.close()
 
+test "serveTcpipForward serves fire-and-forget explicit ports silently":
+  var sm = initMux(true)
+  var cm = initMux(false)
+  var loop = newLoop()
+  let reqPort = freePort()
+  cm.requestTcpipForward("127.0.0.1", reqPort, wantReply = false)
+  var sev: ChanEvent
+  for p in cm.takeOutbox():
+    for ev in sm.feed(p, 0):
+      sev = ev
+  check sev.kind == cevTcpipForward
+  check not sev.wantReply
+  var srvEvts: seq[ChanEvent] = @[]
+  var notes: seq[string] = @[]
+  proc fl() =
+    for p in sm.takeOutbox():
+      for e in cm.feed(p, 0):
+        srvEvts.add(e)
+  proc ignBridge(b: ForwardBridge) = discard
+  proc note(m: string) = notes.add(m)
+  let l = serveTcpipForward(loop, addr sm, sev,
+    proc(h: string, p: int): bool = true, fl, ignBridge, note)
+  check l != nil
+  check l.bound == reqPort
+  check srvEvts.len == 0 # no reply whatsoever per wantReply=false
+  # ... yet the forward is live: an originator gets a channel open
+  var gotOpen = false
+  loop.connect("127.0.0.1", reqPort,
+    onConnect = proc(c: Connection) =
+      discard c.send(@[byte('x')]),
+    onData = proc(c: Connection, d: openArray[byte]) = discard,
+    onError = proc(e: string) =
+      doAssert false, "silent forward must accept: " & e)
+  for _ in 0 ..< 200:
+    loop.poll(25)
+    for e in srvEvts:
+      if e.kind == cevForwardedTcpip:
+        gotOpen = true
+    if gotOpen:
+      break
+  check gotOpen
+  check srvEvts.len == 1 # just the open: still no global reply
+  l.closeListener()
+  loop.close()
+
+test "fire-and-forget port 0 is declined without a reply":
+  var sm = initMux(true)
+  var loop = newLoop()
+  let ev = ChanEvent(kind: cevTcpipForward, fwdHost: "127.0.0.1",
+    fwdPort: 0, wantReply: false)
+  var notes: seq[string] = @[]
+  var answered = 0
+  proc fl() =
+    for p in sm.takeOutbox():
+      inc answered
+  let l = serveTcpipForward(loop, addr sm, ev,
+    proc(h: string, p: int): bool = true, fl,
+    proc(b: ForwardBridge) = discard,
+    proc(m: string) = notes.add(m))
+  check l == nil
+  check answered == 0
+  check notes.len == 1
+  loop.close()
+
 test "serveTcpipForward listens, allocates port 0, reports bound":
   var sm = initMux(true)
   var cm = initMux(false)
@@ -519,7 +583,8 @@ test "loopback: remote forward round trip, cancel stops accepts":
           if l.host == ev.fwdHost and
               (l.port == int(ev.fwdPort) or l.bound == int(ev.fwdPort)):
             l.closeListener()
-            sm.answerCancelTcpipForward(true)
+            if ev.wantReply:
+              sm.answerCancelTcpipForward(true)
         flushSrv()
       of cevOpened, cevOpenFailure, cevData, cevEof, cevClose:
         for l in listeners:
@@ -624,6 +689,14 @@ test "loopback: remote forward round trip, cancel stops accepts":
       break
   check cancelOk
   check listeners[0].closed
+  # fire-and-forget cancel: the close runs, but no answer may be queued
+  # (a stray SUCCESS would corrupt the peer's next global request)
+  let cliSeen = cliEvs.len
+  cm.requestCancelTcpipForward("127.0.0.1", fwdPort, wantReply = false)
+  for _ in 0 ..< 60:
+    pumpOnce()
+  check cliEvs.len == cliSeen
+  check sm.takeOutbox().len == 0
   var refused = false
   loop.connect("127.0.0.1", bound,
     onConnect = proc(c: Connection) =

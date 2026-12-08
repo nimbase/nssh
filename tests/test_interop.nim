@@ -794,7 +794,8 @@ proc routeFwdApp(srv: SshServer, c: ServerConn, app: FwdApp,
           if l.host == ev.fwdHost and
               (l.port == int(ev.fwdPort) or l.bound == int(ev.fwdPort)):
             l.closeListener()
-            app.mux.answerCancelTcpipForward(true)
+            if ev.wantReply:
+              app.mux.answerCancelTcpipForward(true)
       of cevOpened, cevOpenFailure, cevData, cevEof, cevClose:
         var owned = false
         for l in app.listeners:
