@@ -55,7 +55,7 @@ Unknown message types get proper `UNIMPLEMENTED` replies.
 - MACs: `hmac-sha2-256`, `hmac-sha2-512`, ETM variants of both (CTR ciphers; AEAD ciphers need no separate MAC)
 - Auth: `none`, `publickey` (`ssh-ed25519`), `password`
 - Channels: `session` with `exec`, `shell`, `env`, `pty-req`, `window-change`, `signal`, `subsystem`, data, EOF/close, `exit-status`/`exit-signal`;
-  local TCP forwarding (`direct-tcpip`, `ssh -L` shape)
+  local and remote TCP forwarding (`direct-tcpip`/`forwarded-tcpip`, `ssh -L`/`-R` shapes)
 - SFTP: server and client, protocol v3 (the version OpenSSH speaks) plus
   OpenSSH extensions (`posix-rename`, `statvfs`/`fstatvfs`, `hardlink`,
   `fsync`, `lsetstat`, `limits`, `expand-path`, `copy-data`,
@@ -514,7 +514,12 @@ gracefully when OpenSSH is missing. `examples/sftp_loopback.nim` and
   callback policy with default deny, half-close propagation (channel EOF
   shuts the socket write side; target close delivers EOF + CLOSE),
   window-stash overflow tears down instead of growing
-- [ ] Remote forwarding (`tcpip-forward`, `forwarded-tcpip`)
+- [x] Remote TCP forwarding (`ssh -R` shape): `tcpip-forward` /
+  `cancel-tcpip-forward` global requests with explicit SUCCESS/FAILURE
+  answers (bound-port reporting incl. port-0 allocation), server-side
+  `ForwardListener` (accept → `forwarded-tcpip` opens, pre-confirm bytes
+  buffered and replayed, established streams survive cancel), client-side
+  `forwarded-tcpip` accept bridged to a configured local target
 - [ ] Agent forwarding
 
 ### SFTP
@@ -542,7 +547,7 @@ gracefully when OpenSSH is missing. `examples/sftp_loopback.nim` and
 - [x] Client and server with owned event loops (poll/run/close)
 - [x] Typed algorithm offers with forcing for constrained peers and tests
 - [x] 18 test suites covering handshake, ciphers, auth, channels, rekeying, keepalive, SFTP, SFTP client/extensions, Match rules, and TCP forwarding
-- [x] OpenSSH interop both ways: system ssh against our server, our client against sshd, system sftp against our server, our sftp client against sftp-server, system ssh -L through our server
+- [x] OpenSSH interop both ways: system ssh against our server, our client against sshd, system sftp against our server, our sftp client against sftp-server, system ssh -L/-R through our server, our client requesting -R from sshd
 - [x] Offline loopback examples for exec and sftp (no sockets), plus an SFTP throughput bench
 - [x] README with working examples, CHANGELOG, LICENSE
 - [x] Memory-flat bulk transfer: bounded send stash, window re-grant, single-buffer CTR crypto, SFTP throughput bench

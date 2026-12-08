@@ -755,6 +755,7 @@ type
     auth: AuthServer
     mux: ChannelMux
     bridges: Table[uint32, ForwardBridge]
+    listeners: seq[ForwardListener]
     authed: bool
 
 proc routeFwdApp(srv: SshServer, c: ServerConn, app: FwdApp,
@@ -779,19 +780,40 @@ proc routeFwdApp(srv: SshServer, c: ServerConn, app: FwdApp,
           proc(h: string, p: int): bool =
             h == "127.0.0.1" and p == echoPort,
           flushIt, keepBridge)
-      of cevData:
-        let b = app.bridges.getOrDefault(ev.localId)
-        if b != nil:
-          b.pumpChannelData(ev.data)
-      of cevEof:
-        let b = app.bridges.getOrDefault(ev.localId)
-        if b != nil:
-          b.pumpChannelEof()
-      of cevClose:
-        let b = app.bridges.getOrDefault(ev.localId)
-        if b != nil:
-          b.pumpChannelClose()
-          app.bridges.del(ev.localId)
+      of cevTcpipForward:
+        proc flushIt() =
+          for p in app.mux.takeOutbox():
+            srv.sendRaw(c, p)
+        let l = serveTcpipForward(srv.loop, addr app.mux, ev,
+          proc(h: string, p: int): bool = h == "127.0.0.1",
+          flushIt, proc(b: ForwardBridge) = discard)
+        if l != nil:
+          app.listeners.add(l)
+      of cevCancelTcpipForward:
+        for l in app.listeners:
+          if l.host == ev.fwdHost and
+              (l.port == int(ev.fwdPort) or l.bound == int(ev.fwdPort)):
+            l.closeListener()
+            app.mux.answerCancelTcpipForward(true)
+      of cevOpened, cevOpenFailure, cevData, cevEof, cevClose:
+        var owned = false
+        for l in app.listeners:
+          if l.routeChannel(ev):
+            owned = true
+            break
+        if not owned:
+          let b = app.bridges.getOrDefault(ev.localId)
+          if b != nil:
+            case ev.kind
+            of cevData:
+              b.pumpChannelData(ev.data)
+            of cevEof:
+              b.pumpChannelEof()
+            of cevClose:
+              b.pumpChannelClose()
+              app.bridges.del(ev.localId)
+            else:
+              discard
       else:
         discard
     for p in app.mux.takeOutbox():
@@ -819,7 +841,8 @@ proc runSshForwardOnOurServer(): bool =
         auth: initAuthServer(c.session.sessionId,
           checkKey = proc(u, alg: string, blob: seq[byte]): bool {.closure.} = true),
         mux: initMux(true),
-        bridges: initTable[uint32, ForwardBridge]())
+        bridges: initTable[uint32, ForwardBridge](),
+      listeners: @[])
     ,
     onPacket = proc(c: ServerConn, m: byte, p: seq[byte], q: uint32) =
       let app = apps.getOrDefault(cast[pointer](c))
@@ -831,6 +854,8 @@ proc runSshForwardOnOurServer(): bool =
       if app != nil:
         for _, b in app.bridges:
           b.closeBoth()
+        for l in app.listeners:
+          l.closeListener()
         apps.del(cast[pointer](c))
     ,
   )
@@ -920,3 +945,342 @@ test "E: system ssh -L forwards through our server":
   if not (haveTool("ssh") and haveTool("ssh-keygen")):
     skip()
   check runSshForwardOnOurServer()
+
+# ── F: system ssh -R forwards through OUR listener ───────────────────────────
+
+proc runSshRemoteForwardOnOurServer(): bool =
+  ## System `ssh -R` asks our server to listen; the test dials that port
+  ## as originator and the bytes round-trip back through the tunnel to
+  ## an echo target next to the ssh client.
+  let tag = "f-" & $getCurrentProcessId()
+  let tmp = getTempDir() / ("nssh-interop-" & tag)
+  createDir(tmp)
+  defer: removeDir(tmp)
+  let keyPath = tmp / "id_ed"
+  doAssert execShellCmd("ssh-keygen -q -t ed25519 -N '' -f " & keyPath) == 0
+
+  let port = freePort()
+  let echoPort = freePort()
+  let fwdPort = freePort()
+  let hk = generateEdKey()
+  var apps = initTable[pointer, FwdApp]()
+  var srv: SshServer
+  srv = newSshServer(hk, "127.0.0.1", port,
+    onReady = proc(c: ServerConn) =
+      apps[cast[pointer](c)] = FwdApp(
+        auth: initAuthServer(c.session.sessionId,
+          checkKey = proc(u, alg: string, blob: seq[byte]): bool {.closure.} = true),
+        mux: initMux(true),
+        bridges: initTable[uint32, ForwardBridge](),
+        listeners: @[])
+    ,
+    onPacket = proc(c: ServerConn, m: byte, p: seq[byte], q: uint32) =
+      let app = apps.getOrDefault(cast[pointer](c))
+      if app != nil:
+        routeFwdApp(srv, c, app, m, p, q, echoPort)
+    ,
+    onClose = proc(c: ServerConn) =
+      let app = apps.getOrDefault(cast[pointer](c))
+      if app != nil:
+        for _, b in app.bridges:
+          b.closeBoth()
+        for l in app.listeners:
+          l.closeListener()
+        apps.del(cast[pointer](c))
+    ,
+  )
+  # echo target next to the ssh client (same machine here)
+  let echoSrv = newTcpServer(srv.loop,
+    onData = proc(conn: Connection, data: openArray[byte]) =
+      discard conn.send(data))
+  echoSrv.listen("127.0.0.1", echoPort)
+
+  let sshArgs = @["-p", $port, "-i", keyPath,
+             "-o", "BatchMode=yes",
+             "-o", "StrictHostKeyChecking=no",
+             "-o", "UserKnownHostsFile=/dev/null",
+             "-o", "ConnectTimeout=10",
+             "-o", "LogLevel=ERROR",
+             "-o", "ExitOnForwardFailure=yes",
+             "-R", "127.0.0.1:" & $fwdPort & ":127.0.0.1:" & $echoPort,
+             "interop@localhost", "-N"]
+  var got: seq[byte] = @[]
+  var done = false
+  var localErr = ""
+  try:
+    let sshProc = startProcess("ssh", args = sshArgs, options = {poUsePath})
+    let t0 = epochTime()
+    # wait for our listener to come up (ssh requests post-auth)
+    var listening = false
+    while epochTime() - t0 < 20:
+      srv.poll(25)
+      if sshProc.peekExitCode() != -1:
+        break
+      for _, app in apps:
+        for l in app.listeners:
+          if not l.closed and l.bound == fwdPort:
+            listening = true
+      if listening:
+        break
+    # originator dials the remote-forwarded port on our server
+    if listening:
+      srv.loop.connect("127.0.0.1", fwdPort,
+        onConnect = proc(conn: Connection) =
+          discard conn.send("hello-r\n"),
+        onData = proc(conn: Connection, data: openArray[byte]) =
+          let off = got.len
+          got.setLen(off + data.len)
+          if data.len > 0:
+            copyMem(addr got[off], unsafeAddr data[0], data.len)
+          if got == @[byte('h'), byte('e'), byte('l'), byte('l'),
+              byte('o'), byte('-'), byte('r'), byte('\n')]:
+            done = true
+            try: conn.close()
+            except CatchableError: discard
+        ,
+        onClose = proc(conn: Connection) =
+          discard
+        ,
+        onError = proc(err: string) =
+          localErr = err
+      )
+      while not done and epochTime() - t0 < 30:
+        srv.poll(25)
+        if sshProc.peekExitCode() != -1:
+          break
+    let code = sshProc.peekExitCode()
+    var diag = ""
+    if code != -1 and not done:
+      try:
+        diag = sshProc.errorStream().readAll()
+      except ValueError:
+        discard
+    sshProc.kill()
+    sshProc.close()
+    result = done
+    if not result:
+      echo "INTEROP DIAG F: got=", repr(got), " sshCode=", code,
+        " err=", repr(diag), " localErr=", localErr
+  finally:
+    echoSrv.close()
+    srv.close()
+
+test "F: system ssh -R forwards through our listener":
+  if not (haveTool("ssh") and haveTool("ssh-keygen")):
+    skip()
+  check runSshRemoteForwardOnOurServer()
+
+# ── G: OUR client requests a remote forward from system sshd ────────────────
+
+proc runOurRemoteForwardOnSshd(): bool =
+  ## Our client asks system `sshd` to listen (tcpip-forward), an
+  ## originator dials that port, and we bridge the forwarded-tcpip
+  ## channel to a local echo target. Tests our global-request sender
+  ## and client-side forwarded-tcpip accept against real OpenSSH.
+  let tag = "g-" & $getCurrentProcessId()
+  let tmp = getTempDir() / ("nssh-interop-" & tag)
+  createDir(tmp)
+  setFilePermissions(tmp, {fpUserExec, fpUserWrite, fpUserRead})
+  defer: removeDir(tmp)
+  let hostKeyPath = tmp / "host_ed"
+  doAssert execShellCmd("ssh-keygen -q -t ed25519 -N '' -f " & hostKeyPath) == 0
+  let userKey = generateEdKey()
+  writeFile(tmp / "authorized_keys", encodeAuthorizedKeysLine(userKey.pubkey) & "\n")
+  setFilePermissions(tmp / "authorized_keys",
+    {fpUserWrite, fpUserRead})
+  let cfgPath = tmp / "sshd_config"
+  let port = freePort()
+  let fwdPort = freePort()
+  let echoPort = freePort()
+  writeFile(cfgPath,
+    "Port " & $port & "\n" &
+    "ListenAddress 127.0.0.1\n" &
+    "HostKey " & hostKeyPath & "\n" &
+    "PidFile " & tmp / "sshd.pid" & "\n" &
+    "AuthorizedKeysFile " & tmp / "authorized_keys" & "\n" &
+    "PasswordAuthentication no\n" &
+    "PubkeyAuthentication yes\n" &
+    "ChallengeResponseAuthentication no\n" &
+    "UsePAM no\n")
+  let sshdBin = findExe("sshd")
+  doAssert sshdBin != ""
+  let sshdProc = startProcess(sshdBin,
+    args = @["-f", cfgPath, "-E", tmp / "sshd.log"], options = {poUsePath})
+  defer:
+    sshdProc.kill()
+    sshdProc.close()
+  var up = false
+  for _ in 0 ..< 100:
+    var probe = newSocket()
+    try:
+      probe.connect("127.0.0.1", Port(port))
+      up = true
+      probe.close()
+      break
+    except OSError:
+      sleep(50)
+  if not up:
+    echo "INTEROP DIAG G: sshd never listened"
+    return false
+
+  let user = getEnv("USER", "nobody")
+  var diags: seq[string] = @[]
+  proc fail(msg: string) =
+    diags.add(msg)
+
+  var authed = false
+  var authDone = false
+  var fwdUp = false
+  var fwdFailed = false
+  var boundPort = 0
+  var cancelOk = false
+  var ca = initAuthClient("", [0'u8, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    userKey)
+  var cm = initMux(false)
+  var cliBridges: seq[ForwardBridge] = @[]
+  var cli: SshClient
+  proc flushCli() =
+    for p in cm.takeOutbox():
+      cli.sendRaw(p)
+  cli = dial("127.0.0.1", port, autoTrust = true,
+    onReady = proc(c: SshClient) =
+      ca = initAuthClient(user, c.session.sessionId, userKey)
+      ca.authStart()
+      for p in ca.takeOutbox():
+        c.sendRaw(p)
+    ,
+    onPacket = proc(c: SshClient, m: byte, p: seq[byte], q: uint32) =
+      if m < 80 and not authDone:
+        let ev = ca.authFeed(p, q)
+        for q in ca.takeOutbox():
+          c.sendRaw(q)
+        if ev.kind == acSuccess:
+          authDone = true
+          authed = true
+          cm.requestTcpipForward("127.0.0.1", fwdPort)
+          flushCli()
+      elif m >= 80:
+        # Channel packets (90+) and global replies (81/82) both route
+        # through the mux; the < 80 / >= 90 split used by the exec/sftp
+        # tests would drop tcpip-forward answers on the floor.
+        for ev in cm.feed(p, q):
+          case ev.kind
+          of cevGlobalOk:
+            if not fwdUp:
+              fwdUp = true
+              # Requested an explicit port: some servers (this sshd)
+              # answer bare SUCCESS with no port; fall back to what we
+              # asked for. A port-0 allocation without a reported port
+              # would leave the client blind (never requested here).
+              boundPort = if ev.status != 0: int(ev.status) else: fwdPort
+            else:
+              cancelOk = true
+          of cevGlobalFail:
+            fwdFailed = true
+          of cevForwardedTcpip:
+            proc fl() = flushCli()
+            proc ob(b: ForwardBridge) =
+              cliBridges.add(b)
+            serveForwardedTcpip(cli.loop, addr cm, ev, "127.0.0.1",
+              echoPort, fl, ob)
+          of cevData:
+            for b in cliBridges:
+              if b.chId == ev.localId and not b.closed:
+                b.pumpChannelData(ev.data)
+                break
+          of cevEof:
+            for b in cliBridges:
+              if b.chId == ev.localId and not b.closed:
+                b.pumpChannelEof()
+                break
+          of cevClose:
+            for b in cliBridges:
+              if b.chId == ev.localId and not b.closed:
+                b.pumpChannelClose()
+                break
+          else:
+            discard
+        for q in cm.takeOutbox():
+          c.sendRaw(q)
+    ,
+    onError = proc(c: SshClient, msg: string) =
+      diags.add("client err: " & msg)
+    ,
+  )
+  # echo target next to our client
+  let echoSrv = newTcpServer(cli.loop,
+    onData = proc(conn: Connection, data: openArray[byte]) =
+      discard conn.send(data))
+  echoSrv.listen("127.0.0.1", echoPort)
+
+  var ok = false
+  try:
+    for _ in 0 ..< 240:
+      cli.poll(25)
+      if fwdUp or fwdFailed:
+        break
+    if not fwdUp:
+      fail("no forward (failed=" & $fwdFailed & ")")
+    elif boundPort <= 0:
+      fail("no usable bound port")
+    else:
+      let want = @[byte('h'), byte('e'), byte('l'), byte('l'),
+        byte('o'), byte('-'), byte('g'), byte('\n')]
+      var back: seq[byte] = @[]
+      var gotIt = false
+      var origErr = ""
+      cli.loop.connect("127.0.0.1", boundPort,
+        onConnect = proc(conn: Connection) =
+          discard conn.send(want),
+        onData = proc(conn: Connection, data: openArray[byte]) =
+          let off = back.len
+          back.setLen(off + data.len)
+          if data.len > 0:
+            copyMem(addr back[off], unsafeAddr data[0], data.len)
+          if back == want:
+            gotIt = true
+            try: conn.close()
+            except CatchableError: discard
+        ,
+        onError = proc(err: string) =
+          origErr = err
+      )
+      for _ in 0 ..< 240:
+        cli.poll(25)
+        if gotIt or origErr.len > 0:
+          break
+      if not gotIt:
+        fail("no echo (origErr=" & origErr & ")")
+      else:
+        cm.requestCancelTcpipForward("127.0.0.1", fwdPort)
+        flushCli()
+        for _ in 0 ..< 200:
+          cli.poll(25)
+          if cancelOk:
+            break
+        if not cancelOk:
+          fail("no cancel confirm")
+        else:
+          ok = true
+  except SshChannelError as e:
+    fail("channel: " & e.msg)
+  except CatchableError as e:
+    fail("unexpected: " & e.msg)
+  try:
+    echoSrv.close()
+  except CatchableError:
+    discard
+  try:
+    cli.close()
+  except CatchableError:
+    discard
+  result = ok and authed
+  if not result:
+    echo "INTEROP DIAG G: ok=", ok, " authed=", authed,
+      " fwdUp=", fwdUp, " bound=", boundPort, " diags=", diags
+
+test "G: our client requests a remote forward from system sshd":
+  if not (haveTool("sshd") and haveTool("ssh-keygen")):
+    skip()
+  check runOurRemoteForwardOnSshd()

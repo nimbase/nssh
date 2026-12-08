@@ -108,7 +108,7 @@ test "unknown channel type refused cleanly, no raise":
   var sm = initMux(true)
   var w = initWriter()
   w.writeByte(MsgChannelOpen)
-  w.writeString("forwarded-tcpip")
+  w.writeString("x11")
   w.writeUint32(41)
   w.writeUint32(1_048_576)
   w.writeUint32(32_768)
@@ -305,5 +305,336 @@ test "loopback: channel bridged to real TCP echo, half-close survives":
       if ev.kind == cevClose:
         b.pumpChannelClose()
   check sm.takeOutbox().len == 0
+  echoSrv.close()
+  loop.close()
+
+# ── slice B: remote forwarding (`ssh -R` shape) ─────────────────────────
+
+test "tcpip-forward request parses address, port, wantReply":
+  var cm = initMux(false)
+  var sm = initMux(true)
+  cm.requestTcpipForward("127.0.0.1", 4022)
+  var evs: seq[ChanEvent] = @[]
+  for p in cm.takeOutbox():
+    for ev in sm.feed(p, 0):
+      evs.add(ev)
+  check evs.len == 1
+  check evs[0].kind == cevTcpipForward
+  check evs[0].fwdHost == "127.0.0.1"
+  check evs[0].fwdPort == 4022
+  check evs[0].wantReply
+  check sm.takeOutbox().len == 0 # app answers explicitly
+  cm.requestCancelTcpipForward("127.0.0.1", 4022)
+  evs.setLen(0)
+  for p in cm.takeOutbox():
+    for ev in sm.feed(p, 0):
+      evs.add(ev)
+  check evs.len == 1
+  check evs[0].kind == cevCancelTcpipForward
+  check evs[0].fwdHost == "127.0.0.1"
+  check evs[0].fwdPort == 4022
+
+test "forward answers decode: bound port or bare, failure":
+  var cm = initMux(false)
+  var sm = initMux(true)
+  sm.answerTcpipForward(true, 4222)
+  var evs: seq[ChanEvent] = @[]
+  for p in sm.takeOutbox():
+    for ev in cm.feed(p, 0):
+      evs.add(ev)
+  check evs.len == 1
+  check evs[0].kind == cevGlobalOk
+  check evs[0].status == 4222
+  # bare SUCCESS (servers that report no port) decodes to 0
+  var w = initWriter()
+  w.writeByte(MsgRequestSuccess)
+  for ev in cm.feed(w.toBytes(), 1):
+    evs.add(ev)
+  check evs[^1].kind == cevGlobalOk
+  check evs[^1].status == 0
+  sm.answerTcpipForward(false)
+  evs.setLen(0)
+  for p in sm.takeOutbox():
+    for ev in cm.feed(p, 0):
+      evs.add(ev)
+  check evs.len == 1
+  check evs[0].kind == cevGlobalFail
+  sm.answerCancelTcpipForward(true)
+  evs.setLen(0)
+  for p in sm.takeOutbox():
+    for ev in cm.feed(p, 0):
+      evs.add(ev)
+  check evs.len == 1
+  check evs[^1].kind == cevGlobalOk
+
+test "forwarded-tcpip opens only on client mux":
+  var cm = initMux(false)
+  var sm = initMux(true)
+  discard sm.openForwardedTcpipChannel("127.0.0.1", 8080,
+    "10.0.0.9", 5000)
+  var evs: seq[ChanEvent] = @[]
+  for p in sm.takeOutbox():
+    for ev in cm.feed(p, 0):
+      evs.add(ev)
+  check evs.len == 1
+  check evs[0].kind == cevForwardedTcpip
+  check evs[0].fwdHost == "127.0.0.1"
+  check evs[0].fwdPort == 8080
+  check evs[0].originHost == "10.0.0.9"
+  check evs[0].originPort == 5000
+  check cm.channels[evs[0].localId].state == chOpening
+  check cm.takeOutbox().len == 0 # app confirms explicitly
+  cm.confirmChannel(evs[0].localId)
+  var back: seq[ChanEvent] = @[]
+  for p in cm.takeOutbox():
+    for ev in sm.feed(p, 0):
+      back.add(ev)
+  check back.len == 1
+  check back[0].kind == cevOpened
+  # wrong sides raise instead of misrouting
+  var sm2 = initMux(true)
+  discard sm2.openForwardedTcpipChannel("h", 1)
+  expect SshChannelError:
+    for p in sm2.takeOutbox():
+      discard sm.feed(p, 0) # server got forwarded-tcpip
+  var cm2 = initMux(false)
+  let d = cm2.openDirectTcpipChannel("h", 1)
+  expect SshChannelError:
+    for p in cm2.takeOutbox():
+      discard cm.feed(p, 0) # client got direct-tcpip
+  check d in cm2.channels # refused at parse, channel untouched
+
+test "serveTcpipForward denies without policy":
+  var sm = initMux(true)
+  var loop = newLoop()
+  let ev = ChanEvent(kind: cevTcpipForward, fwdHost: "127.0.0.1",
+    fwdPort: 4022, wantReply: true)
+  var answered: seq[ChanEvent] = @[]
+  var cm = initMux(false)
+  proc fl() =
+    for p in sm.takeOutbox():
+      for e in cm.feed(p, 0):
+        answered.add(e)
+  proc noBridge(b: ForwardBridge) =
+    doAssert false, "denied forward must not bridge"
+  let l = serveTcpipForward(loop, addr sm, ev, nil, fl, noBridge)
+  check l == nil
+  check answered.len == 1
+  check answered[0].kind == cevGlobalFail
+  loop.close()
+
+test "serveTcpipForward listens, allocates port 0, reports bound":
+  var sm = initMux(true)
+  var cm = initMux(false)
+  var loop = newLoop()
+  let reqPort = freePort()
+  let ev = ChanEvent(kind: cevTcpipForward, fwdHost: "127.0.0.1",
+    fwdPort: uint32(reqPort), wantReply: true)
+  var answered: seq[ChanEvent] = @[]
+  proc fl() =
+    for p in sm.takeOutbox():
+      for e in cm.feed(p, 0):
+        answered.add(e)
+  proc ignBridge(b: ForwardBridge) = discard
+  let l = serveTcpipForward(loop, addr sm, ev,
+    proc(h: string, p: int): bool = true, fl, ignBridge)
+  check l != nil
+  check l.bound == reqPort
+  check answered.len == 1
+  check answered[0].kind == cevGlobalOk
+  check answered[0].status == uint32(reqPort)
+  # port 0 allocates and reports a real, connectable port
+  let ev0 = ChanEvent(kind: cevTcpipForward, fwdHost: "127.0.0.1",
+    fwdPort: 0, wantReply: true)
+  answered.setLen(0)
+  let l0 = serveTcpipForward(loop, addr sm, ev0,
+    proc(h: string, p: int): bool = true, fl, ignBridge)
+  check l0 != nil
+  check l0.bound != 0
+  check answered[^1].kind == cevGlobalOk
+  check answered[^1].status == uint32(l0.bound)
+  var connected = false
+  loop.connect("127.0.0.1", l0.bound,
+    onConnect = proc(c: Connection) =
+      connected = true
+      c.close(),
+    onData = proc(c: Connection, d: openArray[byte]) = discard,
+    onError = proc(e: string) =
+      doAssert false, "allocated port must accept: " & e)
+  for _ in 0 ..< 200:
+    loop.poll(25)
+    if connected:
+      break
+  check connected
+  # unbindable address fails cleanly with FAILURE, not a raise
+  let evBad = ChanEvent(kind: cevTcpipForward, fwdHost: "256.0.0.1",
+    fwdPort: 9999, wantReply: true)
+  answered.setLen(0)
+  let lBad = serveTcpipForward(loop, addr sm, evBad,
+    proc(h: string, p: int): bool = true, fl, ignBridge)
+  check lBad == nil
+  check answered[^1].kind == cevGlobalFail
+  l.closeListener()
+  l0.closeListener()
+  check l.closed and l0.closed
+  loop.close()
+
+test "loopback: remote forward round trip, cancel stops accepts":
+  var loop = newLoop()
+  let echoPort = freePort()
+  let echoSrv = newTcpServer(loop,
+    onData = proc(conn: Connection, data: openArray[byte]) =
+      discard conn.send(data))
+  echoSrv.listen("127.0.0.1", echoPort)
+  var cm = initMux(false)
+  var sm = initMux(true)
+  var cliEvs: seq[ChanEvent] = @[]
+  var srvEvs: seq[ChanEvent] = @[]
+  proc flushCli() =
+    for p in cm.takeOutbox():
+      for ev in sm.feed(p, 0):
+        srvEvs.add(ev)
+  proc flushSrv() =
+    for p in sm.takeOutbox():
+      for ev in cm.feed(p, 0):
+        cliEvs.add(ev)
+  var listeners: seq[ForwardListener] = @[]
+  var cliBridges: seq[ForwardBridge] = @[]
+  var si = 0
+  var ci = 0
+  proc routeSrv() =
+    while si < srvEvs.len:
+      let ev = srvEvs[si]
+      inc si
+      case ev.kind
+      of cevTcpipForward:
+        proc fl() = flushSrv()
+        proc ob(b: ForwardBridge) = discard
+        let l = serveTcpipForward(loop, addr sm, ev,
+          proc(h: string, p: int): bool = true, fl, ob)
+        if l != nil:
+          listeners.add(l)
+      of cevCancelTcpipForward:
+        for l in listeners:
+          if l.host == ev.fwdHost and
+              (l.port == int(ev.fwdPort) or l.bound == int(ev.fwdPort)):
+            l.closeListener()
+            sm.answerCancelTcpipForward(true)
+        flushSrv()
+      of cevOpened, cevOpenFailure, cevData, cevEof, cevClose:
+        for l in listeners:
+          if l.routeChannel(ev):
+            break
+        flushSrv()
+      else:
+        discard
+  proc routeCli() =
+    while ci < cliEvs.len:
+      let ev = cliEvs[ci]
+      inc ci
+      case ev.kind
+      of cevForwardedTcpip:
+        proc fl() = flushCli()
+        proc ob(b: ForwardBridge) =
+          cliBridges.add(b)
+        serveForwardedTcpip(loop, addr cm, ev, "127.0.0.1", echoPort,
+          fl, ob)
+      of cevData:
+        for b in cliBridges:
+          if b.chId == ev.localId and not b.closed:
+            b.pumpChannelData(ev.data)
+            break
+        flushCli()
+      of cevEof:
+        for b in cliBridges:
+          if b.chId == ev.localId and not b.closed:
+            b.pumpChannelEof()
+            break
+      of cevClose:
+        for b in cliBridges:
+          if b.chId == ev.localId and not b.closed:
+            b.pumpChannelClose()
+            break
+      else:
+        discard
+  proc pumpOnce() =
+    loop.poll(10)
+    flushCli()
+    flushSrv()
+    routeSrv()
+    routeCli()
+  # client requests the remote forward
+  let fwdPort = freePort()
+  cm.requestTcpipForward("127.0.0.1", fwdPort)
+  var fwdOk = false
+  var bound = 0
+  for _ in 0 ..< 400:
+    pumpOnce()
+    for ev in cliEvs:
+      if ev.kind == cevGlobalOk:
+        fwdOk = true
+        bound = int(ev.status)
+    if fwdOk and listeners.len == 1:
+      break
+  check fwdOk
+  check bound == fwdPort
+  check listeners.len == 1
+  check listeners[0].bound == fwdPort
+  # originator connects and sends immediately (pre-confirm race:
+  # bytes must buffer, then replay on confirm)
+  let want = @[byte('v'), byte('i'), byte('a'), byte('-'), byte('r')]
+  var back: seq[byte] = @[]
+  var origDone = false
+  loop.connect("127.0.0.1", bound,
+    onConnect = proc(c: Connection) =
+      discard c.send(want),
+    onData = proc(c: Connection, d: openArray[byte]) =
+      let off = back.len
+      back.setLen(off + d.len)
+      copyMem(addr back[off], unsafeAddr d[0], d.len)
+      if back == want:
+        origDone = true
+        c.close(),
+    onError = proc(e: string) =
+      doAssert false, "originator must connect: " & e)
+  for _ in 0 ..< 400:
+    pumpOnce()
+    if origDone:
+      break
+  check back == want
+  # full circle closed: originator EOF tore everything down
+  var cliClosed = false
+  for _ in 0 ..< 200:
+    pumpOnce()
+    for ev in cliEvs:
+      if ev.kind == cevClose:
+        cliClosed = true
+    if cliClosed:
+      break
+  check cliClosed
+  # cancel stops the listener: new connects are refused
+  cm.requestCancelTcpipForward("127.0.0.1", fwdPort)
+  var cancelOk = false
+  for _ in 0 ..< 200:
+    pumpOnce()
+    for ev in cliEvs:
+      if ev.kind == cevGlobalOk:
+        cancelOk = true
+    if cancelOk:
+      break
+  check cancelOk
+  check listeners[0].closed
+  var refused = false
+  loop.connect("127.0.0.1", bound,
+    onConnect = proc(c: Connection) =
+      c.close(),
+    onData = proc(c: Connection, d: openArray[byte]) = discard,
+    onError = proc(e: string) =
+      refused = true)
+  for _ in 0 ..< 200:
+    loop.poll(25)
+    if refused:
+      break
+  check refused
   echoSrv.close()
   loop.close()

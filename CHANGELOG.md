@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- TCP forwarding, slice B (`ssh -R` shape): `tcpip-forward`/
+  `cancel-tcpip-forward` global request builders + answers (bound port
+  reported, port-0 allocation via `getsockname`), server-side
+  `ForwardListener` (policy-checked bind, accept opens
+  `forwarded-tcpip`, pre-confirm originator bytes buffered and replayed,
+  established streams survive cancel via `routeChannel`), client-side
+  `forwarded-tcpip` accept bridged to a configured local target
+  (`serveForwardedTcpip`). Global replies surface as `cevGlobalOk`
+  (bound port in `status`, 0 when the server reports none) /
+  `cevGlobalFail`. New tests (codec, listener lifecycle, full -R
+  loopback with cancel) and interop cases F (system `ssh -R` through
+  our listener) and G (our client requests -R from system sshd, incl.
+  cancel); `examples/fwd_rloopback.nim`. Interop notes: this sshd
+  answers explicit-port forwards with bare SUCCESS (client falls back
+  to the requested port); `SO_REUSEPORT` lets a duplicate bind succeed,
+  so duplicate forwards are the app's table to refuse.
+  Known limitation (from slice A): powpow discards socket bytes
+  arriving after our SHUT_WR.
 - TCP forwarding, slice A (`ssh -L` shape): `openDirectTcpipChannel`
   builder + `direct-tcpip` parser (RFC 4254 §7.2) in `channel` with
   explicit `confirmChannel`/`denyChannel` (no auto-confirm; OPEN_FAILURE

@@ -73,7 +73,9 @@ type
     cevOpened, cevOpenFailure, cevData, cevExtendedData, cevEof, cevClose,
     cevExec, cevShell, cevEnv, cevPty, cevExitStatus, cevExitSignal,
     cevWindowChange, cevSignal, cevSubsystem, cevWindowAdjust,
-    cevRequestOk, cevRequestFail, cevGlobalRequest, cevDirectTcpip
+    cevRequestOk, cevRequestFail, cevGlobalRequest, cevDirectTcpip,
+    cevTcpipForward, cevCancelTcpipForward, cevForwardedTcpip,
+    cevGlobalOk, cevGlobalFail
 
   ChanEvent* = object
     kind*: ChanEventKind
@@ -82,16 +84,19 @@ type
     dataType*: uint32
     text*: string
     text2*: string
-    status*: uint32 ## exit-status, WINDOW_ADJUST inc, or OPEN_FAILURE
-      ## reason on cevOpenFailure
+    status*: uint32 ## exit-status, WINDOW_ADJUST inc, OPEN_FAILURE
+      ## reason on cevOpenFailure, bound port on cevGlobalOk
     cols*: uint32
     rows*: uint32
     widthPx*: uint32
     heightPx*: uint32
-    fwdHost*: string ## direct-tcpip target host
-    fwdPort*: uint32 ## direct-tcpip target port
-    originHost*: string ## direct-tcpip originator address
-    originPort*: uint32 ## direct-tcpip originator port
+    fwdHost*: string ## direct-tcpip target / tcpip-forward bind address /
+      ## forwarded-tcpip connected host
+    fwdPort*: uint32 ## direct-tcpip target port / tcpip-forward bind
+      ## port / forwarded-tcpip connected port
+    originHost*: string ## direct-tcpip / forwarded-tcpip originator address
+    originPort*: uint32 ## direct-tcpip / forwarded-tcpip originator port
+    wantReply*: bool ## global/channel request expects a reply
 
   ChannelMux* = object
     isServer*: bool
@@ -182,6 +187,79 @@ proc denyChannel*(m: var ChannelMux, id: uint32, reason = OpenAdminProhibited,
   w.writeString("")
   m.outbox.add(w.toBytes())
   m.channels.del(id)
+
+proc openForwardedTcpipChannel*(m: var ChannelMux, connectedHost: string,
+    connectedPort: int, originHost = "127.0.0.1", originPort = 0): uint32 =
+  ## Server: open a forwarded-tcpip channel (RFC 4254 §7.2, `ssh -R`
+  ## shape) toward the client for one accepted socket on a requested
+  ## forward. Returns the local id; the client confirms (cevOpened) or
+  ## refuses (cevOpenFailure).
+  let id = m.nextId
+  inc m.nextId
+  m.channels[id] = Channel(localId: id, localWindow: DefaultWindow,
+    localMaxPkt: DefaultMaxPacket, state: chOpening)
+  var w = initWriter()
+  w.writeByte(MsgChannelOpen)
+  w.writeString("forwarded-tcpip")
+  w.writeUint32(id)
+  w.writeUint32(DefaultWindow)
+  w.writeUint32(DefaultMaxPacket)
+  w.writeString(connectedHost)
+  w.writeUint32(uint32(connectedPort))
+  w.writeString(originHost)
+  w.writeUint32(uint32(originPort))
+  m.outbox.add(w.toBytes())
+  result = id
+
+proc sendGlobalRequest(m: var ChannelMux, name: string, wantReply: bool,
+    body: proc(w: var Writer) {.closure.} = nil) =
+  ## Client: queue a GLOBAL_REQUEST (RFC 4254 §4). Only one may be
+  ## outstanding per connection: the reply is a bare SUCCESS/FAILURE
+  ## with no id, so the app must correlate by order.
+  var w = initWriter()
+  w.writeByte(MsgGlobalRequest)
+  w.writeString(name)
+  w.writeBool(wantReply)
+  if body != nil:
+    body(w)
+  m.outbox.add(w.toBytes())
+
+proc requestTcpipForward*(m: var ChannelMux, address: string, port: int,
+    wantReply = true) =
+  ## Client: ask the server to listen on address:port (RFC 4254 §7.1,
+  ## `ssh -R` shape). Port 0 asks the server to allocate one and report
+  ## it in the SUCCESS reply (cevGlobalOk.status).
+  m.sendGlobalRequest("tcpip-forward", wantReply,
+    proc(w: var Writer) {.closure.} =
+      w.writeString(address)
+      w.writeUint32(uint32(port)))
+
+proc requestCancelTcpipForward*(m: var ChannelMux, address: string,
+    port: int, wantReply = true) =
+  ## Client: release a forward previously requested with
+  ## requestTcpipForward. Replies bare SUCCESS/FAILURE.
+  m.sendGlobalRequest("cancel-tcpip-forward", wantReply,
+    proc(w: var Writer) {.closure.} =
+      w.writeString(address)
+      w.writeUint32(uint32(port)))
+
+proc answerTcpipForward*(m: var ChannelMux, ok: bool, boundPort = 0) =
+  ## Server: answer a tcpip-forward request. On success with an
+  ## allocated port (requested port 0), report the bound port in the
+  ## SUCCESS payload per RFC 4254 §7.1.
+  var w = initWriter()
+  if ok:
+    w.writeByte(MsgRequestSuccess)
+    w.writeUint32(uint32(boundPort))
+  else:
+    w.writeByte(MsgRequestFailure)
+  m.outbox.add(w.toBytes())
+
+proc answerCancelTcpipForward*(m: var ChannelMux, ok: bool) =
+  ## Server: answer a cancel-tcpip-forward request (bare SUCCESS/FAILURE).
+  var w = initWriter()
+  w.writeByte(if ok: MsgRequestSuccess else: MsgRequestFailure)
+  m.outbox.add(w.toBytes())
 
 proc sendRequest(m: var ChannelMux, id: uint32, name: string, wantReply: bool,
                  body: proc(w: var Writer) {.closure.} = nil) =
@@ -458,14 +536,14 @@ proc feedInner(m: var ChannelMux, payload: openArray[byte],
   var r = initReader(payload)
   case r.readByte()
   of MsgChannelOpen:
-    if not m.isServer:
-      raise newException(SshChannelError, "ssh channel: client got OPEN")
     let typ = r.readStringStr()
     let sender = r.readUint32()
     let win = r.readUint32()
     let maxpkt = r.readUint32()
     case typ
     of "session":
+      if not m.isServer:
+        raise newException(SshChannelError, "ssh channel: client got session OPEN")
       if not r.isExhausted():
         raise newException(SshChannelError, "ssh channel: OPEN trailing bytes")
       let id = m.nextId
@@ -483,8 +561,11 @@ proc feedInner(m: var ChannelMux, payload: openArray[byte],
       result.add(ChanEvent(kind: cevOpened, localId: id))
     of "direct-tcpip":
       # RFC 4254 §7.2: host/port to connect plus originator address/port.
+      # Server-only: clients never receive channel opens of this type.
       # No auto-confirm: the app policy-checks (and dials) first, then
       # answers with confirmChannel/denyChannel.
+      if not m.isServer:
+        raise newException(SshChannelError, "ssh channel: client got direct-tcpip")
       let host = r.readStringStr()
       let port = r.readUint32()
       let origHost = r.readStringStr()
@@ -498,6 +579,27 @@ proc feedInner(m: var ChannelMux, payload: openArray[byte],
         remoteWindow: win, remoteMaxPkt: maxpkt, state: chOpening)
       result.add(ChanEvent(kind: cevDirectTcpip, localId: id, fwdHost: host,
         fwdPort: port, originHost: origHost, originPort: origPort))
+    of "forwarded-tcpip":
+      # RFC 4254 §7.2: a connection arrived on a requested forward.
+      # Client-only (servers never receive this type). No auto-confirm:
+      # the app dials its configured local target first, then answers
+      # with confirmChannel/denyChannel.
+      if m.isServer:
+        raise newException(SshChannelError, "ssh channel: server got forwarded-tcpip")
+      let connectedHost = r.readStringStr()
+      let connectedPort = r.readUint32()
+      let origHost = r.readStringStr()
+      let origPort = r.readUint32()
+      if not r.isExhausted():
+        raise newException(SshChannelError, "ssh channel: OPEN trailing bytes")
+      let id = m.nextId
+      inc m.nextId
+      m.channels[id] = Channel(localId: id, remoteId: sender, hasRemote: true,
+        localWindow: DefaultWindow, localMaxPkt: DefaultMaxPacket,
+        remoteWindow: win, remoteMaxPkt: maxpkt, state: chOpening)
+      result.add(ChanEvent(kind: cevForwardedTcpip, localId: id,
+        fwdHost: connectedHost, fwdPort: connectedPort,
+        originHost: origHost, originPort: origPort))
     else:
       # Unknown type (e.g. forwarded-tcpip, x11): the type-specific tail
       # is opaque to us — ignore it and refuse cleanly. Never raise
@@ -703,19 +805,50 @@ proc feedInner(m: var ChannelMux, payload: openArray[byte],
     let recipient = r.readUint32()
     result.add(ChanEvent(kind: cevRequestFail, localId: recipient))
   of MsgGlobalRequest:
-    # RFC 4254 §4: server announcements like hostkeys-00@openssh.com.
-    # Request data is type-specific; without a registry we decline when a
-    # reply is wanted and surface the name to the app otherwise.
+    # RFC 4254 §4: server announcements like hostkeys-00@openssh.com,
+    # or tcpip-forward / cancel-tcpip-forward (RFC 4254 §7.1).
+    # Anything unrecognized is declined when a reply is wanted and
+    # surfaced to the app otherwise.
     let name = r.readStringStr()
     let wantReply = r.readBool()
-    if wantReply:
-      var w = initWriter()
-      w.writeByte(MsgRequestFailure)
-      m.outbox.add(w.toBytes())
-    result.add(ChanEvent(kind: cevGlobalRequest, text: name))
-  of MsgRequestSuccess, MsgRequestFailure:
-    # Replies to global requests we never send in MVP; drop.
-    discard
+    case name
+    of "tcpip-forward":
+      let address = r.readStringStr()
+      let port = r.readUint32()
+      if not r.isExhausted():
+        raise newException(SshChannelError, "ssh channel: forward trailing")
+      result.add(ChanEvent(kind: cevTcpipForward, fwdHost: address,
+        fwdPort: port, wantReply: wantReply))
+    of "cancel-tcpip-forward":
+      let address = r.readStringStr()
+      let port = r.readUint32()
+      if not r.isExhausted():
+        raise newException(SshChannelError, "ssh channel: forward trailing")
+      result.add(ChanEvent(kind: cevCancelTcpipForward, fwdHost: address,
+        fwdPort: port, wantReply: wantReply))
+    else:
+      if wantReply:
+        var w = initWriter()
+        w.writeByte(MsgRequestFailure)
+        m.outbox.add(w.toBytes())
+      result.add(ChanEvent(kind: cevGlobalRequest, text: name,
+        wantReply: wantReply))
+  of MsgRequestSuccess:
+    # Reply to one of our global requests (only one may be
+    # outstanding). A tcpip-forward success carries the bound port
+    # (nonzero when the server allocated from port 0); other replies
+    # are bare.
+    var boundPort = 0'u32
+    if not r.isExhausted():
+      boundPort = r.readUint32()
+      if not r.isExhausted():
+        raise newException(SshChannelError, "ssh channel: SUCCESS trailing")
+    result.add(ChanEvent(kind: cevGlobalOk, status: boundPort))
+  of MsgRequestFailure:
+    # Reply to one of our global requests.
+    if not r.isExhausted():
+      raise newException(SshChannelError, "ssh channel: FAILURE trailing")
+    result.add(ChanEvent(kind: cevGlobalFail))
   of MsgIgnore, MsgDebug:
     # Transport keepalives; nothing to do.
     discard
