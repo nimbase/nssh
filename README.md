@@ -478,7 +478,7 @@ gracefully when OpenSSH is missing. `examples/sftp_loopback.nim` and
 
 ## Roadmap
 
-### Transport and crypto
+### Implemented
 
 - [x] Binary packet protocol: version exchange, framing, padding, limits
 - [x] Key exchange: curve25519-sha256, diffie-hellman-group14-sha256
@@ -487,43 +487,23 @@ gracefully when OpenSSH is missing. `examples/sftp_loopback.nim` and
 - [x] Host keys: ssh-ed25519 (generate, sign, verify, authorized_keys, fingerprints)
 - [x] Independent C2S/S2C cipher and MAC negotiation (RFC 4253 section 7.1)
 - [x] OpenSSH framing fixes: ETM clear-length CTR packets, GCM nonce from the full KEX IV
-- [ ] More key exchange: groups 15-18, DH-GEX, ecdh-nistp, strict-kex (Terrapin mitigation)
-- [ ] More host keys: ECDSA, RSA-SHA2
-- [ ] server-sig-algs extension
-- [ ] Opt-in compression through nim-zlib (including delayed zlib@openssh.com)
-
-### Session and auth
-
 - [x] Session state machine: handshake, NEWKEYS, encrypted transport, disconnect
 - [x] Auth methods none, publickey (ed25519), and password, client and server
 - [x] Known-hosts verification with strict and trust-on-first-use modes
 - [x] Transparent RFC 4253 rekeying with automatic triggers (1 GB / 1M packets / 3600 s)
 - [x] Opt-in keepalive IGNORE timer plus idle timeout
 - [x] Sequence numbers raise instead of wrapping
-- [ ] keyboard-interactive authentication
-- [ ] OpenSSH certificates
-
-### Channels
-
 - [x] Session channels: open, exec, shell, env, pty-req, data, EOF/close, exit status and exit signal
 - [x] window-change and signal events plus senders
 - [x] Explicit subsystem authorization (no auto-accept, the app replies)
-- [x] Local TCP forwarding (`ssh -L` shape): `direct-tcpip` open builder
-  and parser (RFC 4254 §7.2) with explicit confirm/deny, `ForwardBridge`
-  (`forward` module) binding a channel to a powpow socket both ways,
-  callback policy with default deny, half-close propagation (channel EOF
-  shuts the socket write side; target close delivers EOF + CLOSE),
-  window-stash overflow tears down instead of growing
+- [x] Local TCP forwarding (`ssh -L` shape): `direct-tcpip` with explicit
+  confirm/deny, `ForwardBridge` binding channel to socket both ways,
+  default-deny policy, half-close propagation, bounded stash teardown
 - [x] Remote TCP forwarding (`ssh -R` shape): `tcpip-forward` /
-  `cancel-tcpip-forward` global requests with explicit SUCCESS/FAILURE
-  answers (bound-port reporting incl. port-0 allocation), server-side
-  `ForwardListener` (accept → `forwarded-tcpip` opens, pre-confirm bytes
-  buffered and replayed, established streams survive cancel), client-side
-  `forwarded-tcpip` accept bridged to a configured local target
-- [ ] Agent forwarding
-
-### SFTP
-
+  `cancel-tcpip-forward` with bound-port answers (incl. port-0
+  allocation and silent fire-and-forget), server-side `ForwardListener`
+  (pre-confirm buffering, streams survive cancel), client-side
+  `forwarded-tcpip` bridged to a configured target
 - [x] SFTP v3 server with the full file, dir, status, rename, and symlink op set
 - [x] Pluggable SftpBackend plus sandboxed OsBackend and ReadOnlyBackend
 - [x] User and group Match rules with root expansion, read-only flag, and umask
@@ -540,23 +520,29 @@ gracefully when OpenSSH is missing. `examples/sftp_loopback.nim` and
 - [x] Async server dispatch (`sftp_async`: ThreadPool workers + postToLoop,
   one op at a time per connection) and async file-chunk helpers
 - [x] SYMLINK wire order follows OpenSSH (target then link, PROTOCOL §4.1)
-- [ ] SFTP v4 to v6 as negotiated deltas
-
-### Wiring, tests, and releases
-
 - [x] Client and server with owned event loops (poll/run/close)
 - [x] Typed algorithm offers with forcing for constrained peers and tests
 - [x] 18 test suites covering handshake, ciphers, auth, channels, rekeying, keepalive, SFTP, SFTP client/extensions, Match rules, and TCP forwarding
 - [x] OpenSSH interop both ways: system ssh against our server, our client against sshd, system sftp against our server, our sftp client against sftp-server, system ssh -L/-R through our server, our client requesting -R from sshd
-- [x] Offline loopback examples for exec and sftp (no sockets), plus an SFTP throughput bench
-- [x] README with working examples, CHANGELOG, LICENSE
+- [x] Offline loopback examples for exec, sftp and forwarding (no sockets), plus an SFTP throughput bench
 - [x] Memory-flat bulk transfer: bounded send stash, window re-grant, single-buffer CTR crypto, SFTP throughput bench
+
+### Next
+
+- [ ] More key exchange: groups 15-18, DH-GEX, ecdh-nistp, strict-kex (Terrapin mitigation)
+- [ ] More host keys: ECDSA, RSA-SHA2
+- [ ] server-sig-algs extension
+- [ ] Opt-in compression through nim-zlib (including delayed zlib@openssh.com)
+- [ ] keyboard-interactive authentication
+- [ ] OpenSSH certificates
+- [ ] Agent forwarding
+- [ ] SFTP v4 to v6 as negotiated deltas
 - [ ] GCM/chacha single-buffer pass (needs allocator-aware nimcypher APIs)
 - [ ] Throughput benchmarks across all ciphers
 - [ ] CI running the full suite
 - [ ] 0.2.0 release
 
-Legacy algorithms (CBC, 3DES, SHA-1 MACs) stay out on purpose.
+Deliberately out, on purpose: CBC, 3DES, SHA-1 MACs.
 
 ### References
 - https://www.sftp.net/specification
