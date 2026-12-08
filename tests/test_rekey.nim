@@ -221,29 +221,38 @@ test "keepalive interval sends IGNORE, idle timeout disconnects":
 
 test "known_hosts parse, match, file round trip":
   let kp = generateEdKey()
-  let line = encodeKnownHostsLine("example.com", 22, kp.pubkey)
+  let line = encodeKnownHostsLine("example.com", 22,
+    HostKeyEd25519, encodePubBlob(kp.pubkey))
   let entries = parseKnownHostsLine(line)
   check entries.len == 1
   check entries[0].host == "example.com"
-  check matchKnownHostEntry(entries, "example.com", 22, kp.pubkey)
-  check not matchKnownHostEntry(entries, "other.com", 22, kp.pubkey)
+  check matchKnownHostEntry(entries, "example.com", 22,
+    HostKeyEd25519, encodePubBlob(kp.pubkey))
+  check not matchKnownHostEntry(entries, "other.com", 22,
+    HostKeyEd25519, encodePubBlob(kp.pubkey))
   let other = generateEdKey()
-  check not matchKnownHostEntry(entries, "example.com", 22, other.pubkey)
+  check not matchKnownHostEntry(entries, "example.com", 22,
+    HostKeyEd25519, encodePubBlob(other.pubkey))
   # Port-qualified form.
-  let line2 = encodeKnownHostsLine("example.com", 2222, kp.pubkey)
+  let line2 = encodeKnownHostsLine("example.com", 2222,
+    HostKeyEd25519, encodePubBlob(kp.pubkey))
   let e2 = parseKnownHostsLine(line2)
   check e2[0].port == 2222
-  check matchKnownHostEntry(e2, "example.com", 2222, kp.pubkey)
-  check not matchKnownHostEntry(e2, "example.com", 22, kp.pubkey)
+  check matchKnownHostEntry(e2, "example.com", 2222,
+    HostKeyEd25519, encodePubBlob(kp.pubkey))
+  check not matchKnownHostEntry(e2, "example.com", 22,
+    HostKeyEd25519, encodePubBlob(kp.pubkey))
   # File round trip + append.
   let dir = getTempDir() / "nssh-knownhosts-test"
   createDir(dir)
   let path = dir / "known_hosts"
   if fileExists(path):
     removeFile(path)
-  appendKnownHost(path, "example.com", 22, kp.pubkey)
+  appendKnownHost(path, "example.com", 22,
+    HostKeyEd25519, encodePubBlob(kp.pubkey))
   let loaded = loadKnownHosts(path)
-  check matchKnownHostEntry(loaded, "example.com", 22, kp.pubkey)
+  check matchKnownHostEntry(loaded, "example.com", 22,
+    HostKeyEd25519, encodePubBlob(kp.pubkey))
   removeFile(path)
   removeDir(dir)
 
@@ -254,7 +263,7 @@ test "strict host verification rejects unknown, accepts pinned":
   cli.peerHost = "example.com"
   cli.peerPort = 22
   cli.knownHosts = @[KnownHostEntry(host: "example.com", port: -1,
-    alg: HostKeyEd25519, pubkey: hk.pubkey)]
+    alg: HostKeyEd25519, blob: encodePubBlob(hk.pubkey))]
   var srv = initServer(hk)
   cli.startHandshake()
   srv.startHandshake()
@@ -267,7 +276,7 @@ test "strict host verification rejects unknown, accepts pinned":
   cli2.peerHost = "example.com"
   cli2.peerPort = 22
   cli2.knownHosts = @[KnownHostEntry(host: "example.com", port: -1,
-    alg: HostKeyEd25519, pubkey: hk.pubkey)]
+    alg: HostKeyEd25519, blob: encodePubBlob(hk.pubkey))]
   var srv2 = initServer(hk2)
   cli2.startHandshake()
   srv2.startHandshake()

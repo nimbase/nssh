@@ -1,14 +1,15 @@
-# SSH known_hosts: parse, match, persist ssh-ed25519 pins.
+# SSH known_hosts: parse, match, persist ssh-ed25519 and ssh-rsa pins.
 #
 # File format (OpenSSH CLIENT.INPUT): one line per key:
 #   hosts SP alg SP base64 [SP comment]
 # where hosts is a comma-separated list of host patterns, each either
 # `host`, `host,host2`, `[host]:port`, or hashed `|1|salt|hash`.
-# MVP scope: plain hosts + `[host]:port` + `ssh-ed25519` only. Hashed
+# MVP scope: plain hosts + `[host]:port`; ed25519 and RSA keys. Hashed
 # entries, markers (@revoked/@cert-authority), and other key types raise
 # a descriptive error instead of being silently skipped.
 
 import std/base64
+import std/sequtils
 import std/strutils
 import std/os
 
@@ -47,7 +48,7 @@ proc parseHostPattern*(pat: string): tuple[host: string, port: int] =
 
 proc parseKnownHostsLine*(line: string): seq[KnownHostEntry] =
   ## Expand one line into entries (one per host pattern). Raises on
-  ## empty/comment, hashed hosts, markers, or non-ed25519 algorithms.
+  ## empty/comment, hashed hosts, markers, or non-ed25519/non-RSA algorithms.
   result = @[]
   let s = line.strip()
   if s.len == 0 or s[0] == '#':
@@ -58,7 +59,7 @@ proc parseKnownHostsLine*(line: string): seq[KnownHostEntry] =
   if parts[0].startsWith("@"):
     raise newException(KnownHostsError,
       "ssh known_hosts: markers unsupported: " & parts[0])
-  if parts[1] != HostKeyEd25519:
+  if parts[1] != HostKeyEd25519 and parts[1] != HostKeyRsa:
     raise newException(KnownHostsError,
       "ssh known_hosts: unsupported algorithm " & parts[1])
   let blob =
@@ -68,11 +69,15 @@ proc parseKnownHostsLine*(line: string): seq[KnownHostEntry] =
       raise newException(KnownHostsError, "ssh known_hosts: bad base64: " & e.msg)
   if blob.len == 0:
     raise newException(KnownHostsError, "ssh known_hosts: empty key blob")
-  let pubkey = parsePubBlob(blob.toOpenArrayByte(0, blob.high))
+  # Validate the blob parses for its algorithm (rejects garbage early).
+  if parts[1] == HostKeyEd25519:
+    discard parsePubBlob(blob.toOpenArrayByte(0, blob.high))
+  else:
+    discard parseRsaPubBlob(blob.toOpenArrayByte(0, blob.high))
   for pat in parts[0].split(','):
     let (host, port) = parseHostPattern(pat.strip())
-    result.add(KnownHostEntry(host: host, port: port, alg: HostKeyEd25519,
-      pubkey: pubkey))
+    result.add(KnownHostEntry(host: host, port: port, alg: parts[1],
+      blob: blob.toOpenArrayByte(0, blob.high).toSeq()))
 
 proc loadKnownHosts*(path: string): seq[KnownHostEntry] =
   ## Load a known_hosts file, skipping blanks/comments, failing on
@@ -88,11 +93,11 @@ proc loadKnownHosts*(path: string): seq[KnownHostEntry] =
       result.add(e)
 
 proc matchKnownHostEntry*(entries: openArray[KnownHostEntry], host: string,
-    port: int, pubkey: array[32, byte]): bool =
+    port: int, alg: string, blob: openArray[byte]): bool =
   for e in entries:
-    if e.alg != HostKeyEd25519:
+    if e.alg != alg:
       continue
-    if e.pubkey != pubkey:
+    if e.blob != blob:
       continue
     if e.port != -1 and port != 0 and e.port != port:
       continue
@@ -102,14 +107,14 @@ proc matchKnownHostEntry*(entries: openArray[KnownHostEntry], host: string,
   return false
 
 proc encodeKnownHostsLine*(host: string, port: int,
-    pubkey: array[32, byte]): string =
-  ## `host ssh-ed25519 BASE64` or `[host]:port ssh-ed25519 BASE64`.
-  let b64 = base64.encode(encodePubBlob(pubkey))
+    alg: string, blob: openArray[byte]): string =
+  ## `host alg BASE64` or `[host]:port alg BASE64` (any key algorithm).
+  let b64 = base64.encode(blob)
   let h = if port > 0 and port != 22: "[" & host & "]:" & $port else: host
-  result = h & " " & HostKeyEd25519 & " " & b64
+  result = h & " " & alg & " " & b64
 
 proc appendKnownHost*(path: string, host: string, port: int,
-    pubkey: array[32, byte]) =
+    alg: string, blob: openArray[byte]) =
   ## Append one pin, creating parent dirs. Caller should have verified
   ## out-of-band (TOFU prompt / fingerprint check) before calling.
   let (dir, _) = splitPath(path)
@@ -117,4 +122,4 @@ proc appendKnownHost*(path: string, host: string, port: int,
     createDir(dir)
   var f = open(path, fmAppend)
   defer: f.close()
-  f.writeLine(encodeKnownHostsLine(host, port, pubkey))
+  f.writeLine(encodeKnownHostsLine(host, port, alg, blob))

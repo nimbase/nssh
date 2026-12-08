@@ -532,7 +532,13 @@ gracefully when OpenSSH is missing. `examples/sftp_loopback.nim` and
 ### Next
 
 - [ ] More key exchange: groups 15-18, DH-GEX, ecdh-nistp, strict-kex (Terrapin mitigation)
-- [ ] More host keys: ECDSA, RSA-SHA2
+- [x] RSA host-key verification: `ssh-rsa` blobs, `rsa-sha2-256/512`
+  signatures (PKCS#1 v1.5), OpenSSL backend by default with a pure-Nim
+  nimcypher backend behind `-d:nsshPureRsa`, wired into KEXDH
+  verification and blob-based known-hosts pinning
+- [ ] RSA host-key signing: server offers `ssh-rsa`, signs with
+  `rsa-sha2-256/512` (both backends)
+- [ ] More host keys: ECDSA
 - [ ] server-sig-algs extension
 - [ ] Opt-in compression through nim-zlib (including delayed zlib@openssh.com)
 - [ ] keyboard-interactive authentication

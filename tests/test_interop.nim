@@ -1294,3 +1294,138 @@ test "G: our client requests a remote forward from system sshd":
   if not (haveTool("sshd") and haveTool("ssh-keygen")):
     skip()
   check runOurRemoteForwardOnSshd()
+
+# ── H: OUR client verifies an RSA host key on system sshd ───────────────────
+
+proc runOurClientOnRsaSshd(): bool =
+  ## System `sshd` with an RSA host key only; our client verifies the
+  ## rsa-sha2 signature and pins the key via a strict known_hosts file
+  ## (exercises the generalized blob-based known-hosts path too).
+  let tag = "h-" & $getCurrentProcessId()
+  let tmp = getTempDir() / ("nssh-interop-" & tag)
+  createDir(tmp)
+  setFilePermissions(tmp, {fpUserExec, fpUserWrite, fpUserRead})
+  defer: removeDir(tmp)
+  doAssert execShellCmd("ssh-keygen -q -t rsa -b 2048 -N '' -f " &
+    tmp / "host_rsa") == 0
+  let userKey = generateEdKey()
+  writeFile(tmp / "authorized_keys", encodeAuthorizedKeysLine(userKey.pubkey) & "\n")
+  setFilePermissions(tmp / "authorized_keys",
+    {fpUserWrite, fpUserRead})
+  # known_hosts pin built from sshd's own .pub via our parsers
+  let pubLine = readFile(tmp / "host_rsa.pub")
+  let (pubAlg, pubBlob, _) = parseAuthorizedKeysBlob(pubLine)
+  doAssert pubAlg == HostKeyRsa
+  let cfgPath = tmp / "sshd_config"
+  let port = freePort()
+  writeFile(cfgPath,
+    "Port " & $port & "\n" &
+    "ListenAddress 127.0.0.1\n" &
+    "HostKey " & tmp / "host_rsa" & "\n" &
+    "PidFile " & tmp / "sshd.pid" & "\n" &
+    "AuthorizedKeysFile " & tmp / "authorized_keys" & "\n" &
+    "PasswordAuthentication no\n" &
+    "PubkeyAuthentication yes\n" &
+    "ChallengeResponseAuthentication no\n" &
+    "UsePAM no\n" &
+    "HostKeyAlgorithms rsa-sha2-512,rsa-sha2-256\n" &
+    "PubkeyAcceptedAlgorithms ssh-ed25519\n")
+  writeFile(tmp / "known_hosts",
+    encodeKnownHostsLine("127.0.0.1", port, HostKeyRsa, pubBlob) & "\n")
+  let sshdBin = findExe("sshd")
+  doAssert sshdBin != ""
+  let sshdProc = startProcess(sshdBin,
+    args = @["-f", cfgPath, "-E", tmp / "sshd.log"], options = {poUsePath})
+  defer:
+    sshdProc.kill()
+    sshdProc.close()
+  var up = false
+  for _ in 0 ..< 100:
+    var probe = newSocket()
+    try:
+      probe.connect("127.0.0.1", Port(port))
+      up = true
+      probe.close()
+      break
+    except OSError:
+      sleep(50)
+  if not up:
+    echo "INTEROP DIAG H: sshd never listened"
+    return false
+
+  let user = getEnv("USER", "nobody")
+  var authed = false
+  var gotData = ""
+  var gotStatus = -1
+  var gotClosed = false
+  var authDone = false
+  var chanOpened = false
+  var execSent = false
+  var ca = initAuthClient("", [0'u8, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    userKey)
+  var cm = initMux(false)
+  var cli: SshClient
+  cli = dial("127.0.0.1", port,
+    knownHostsFile = tmp / "known_hosts",
+    onReady = proc(c: SshClient) =
+      ca = initAuthClient(user, c.session.sessionId, userKey)
+      ca.authStart()
+      for p in ca.takeOutbox():
+        c.sendRaw(p)
+    ,
+    onPacket = proc(c: SshClient, m: byte, p: seq[byte], q: uint32) =
+      if m < 80 and not authDone:
+        let ev = ca.authFeed(p, q)
+        for q in ca.takeOutbox():
+          c.sendRaw(q)
+        if ev.kind == acSuccess:
+          authDone = true
+          authed = true
+          discard cm.openSessionChannel()
+          for q in cm.takeOutbox():
+            c.sendRaw(q)
+      elif m >= 90:
+        for ev in cm.feed(p, q):
+          case ev.kind
+          of cevOpened:
+            if not execSent:
+              execSent = true
+              chanOpened = true
+              cm.requestExec(ev.localId, "echo from-rsa")
+              for q in cm.takeOutbox():
+                c.sendRaw(q)
+          of cevData:
+            for b in ev.data:
+              gotData.add(char(b))
+          of cevExitStatus:
+            gotStatus = int(ev.status)
+          of cevClose:
+            gotClosed = true
+          else:
+            discard
+        for q in cm.takeOutbox():
+          c.sendRaw(q)
+    ,
+    onError = proc(c: SshClient, msg: string) =
+      echo "client err: ", msg
+    ,
+  )
+  try:
+    for _ in 0 ..< 800:
+      if gotClosed and gotStatus == 0:
+        break
+      cli.poll(25)
+  finally:
+    cli.close()
+  result = authed and chanOpened and gotData == "from-rsa\n" and
+    gotStatus == 0 and gotClosed and cli.session.peerStrictKex
+  if not result:
+    echo "INTEROP DIAG H: authed=", authed, " chan=", chanOpened,
+      " data=", repr(gotData), " status=", gotStatus,
+      " closed=", gotClosed, " strict=", cli.session.peerStrictKex
+
+test "H: our client verifies an RSA host key on system sshd":
+  if not (haveTool("sshd") and haveTool("ssh-keygen")):
+    skip()
+  check runOurClientOnRsaSshd()

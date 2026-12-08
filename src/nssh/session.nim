@@ -87,7 +87,7 @@ type
     host*: string
     port*: int  ## -1 = any port
     alg*: string
-    pubkey*: array[32, byte]
+    blob*: seq[byte] ## full public key blob (encodePubBlob output)
 
   SessionEvent* = object
     kind*: EventKind
@@ -118,7 +118,7 @@ type
     verifyMode*: VerifyMode
     knownHosts*: seq[KnownHostEntry]
     onHostKey*: proc(host: string, port: int, alg: string,
-                     pubkey: array[32, byte]): bool {.closure.}
+                     blob: seq[byte]): bool {.closure.}
     peerHost*: string        ## remote host for known-hosts matching
     peerPort*: int
     kexName*: string
@@ -207,7 +207,9 @@ proc initClient*(autoTrust = false): SshSession =
   result.stage = stVersion
   result.vLocal = SshVersion
   result.kexOffer = @[KexCurve25519Sha256, KexGroup14Sha256]
-  result.hostKeyOffer = @[HostKeyEd25519]
+  # Client offers RSA host keys too (verify-only for now); the server
+  # only offers what it can sign (ed25519 until the RSA sign phase).
+  result.hostKeyOffer = @[HostKeyEd25519, RsaSigSha256, RsaSigSha512]
   result.cipherOffer = @[ckChacha20Poly1305, ckAes128Ctr, ckAes256Ctr,
                          ckAes128Gcm, ckAes256Gcm]
   result.macOffer = @[mkHmacSha256, mkHmacSha512,
@@ -341,7 +343,8 @@ proc selectAlgorithms(cLists, svLists: array[10, seq[string]]): tuple[
   if result.kex != KexCurve25519Sha256 and result.kex != KexGroup14Sha256:
     raise newException(SshSessionError, "ssh session: unsupported kex " & result.kex)
   result.hostkey = pickFirst(cLists[1], svLists[1])
-  if result.hostkey != HostKeyEd25519:
+  if result.hostkey != HostKeyEd25519 and result.hostkey != RsaSigSha256 and
+      result.hostkey != RsaSigSha512:
     raise newException(SshSessionError, "ssh session: unsupported hostkey")
   result.cipherC2s = pickFirst(cLists[2], svLists[2])
   result.cipherS2c = pickFirst(cLists[3], svLists[3])
@@ -770,11 +773,12 @@ proc activatePendingKeys(s: var SshSession) =
     s.pendingMacS2c, s.role == rClient)
   s.hasPendingKeys = true
 
-proc matchKnownHost(s: SshSession, pubkey: array[32, byte]): bool =
+proc matchKnownHost(s: SshSession, alg: string,
+    blob: openArray[byte]): bool =
   for e in s.knownHosts:
-    if e.alg != HostKeyEd25519:
+    if e.alg != alg:
       continue
-    if e.pubkey != pubkey:
+    if e.blob != blob:
       continue
     if e.port != -1 and s.peerPort != 0 and e.port != s.peerPort:
       continue
@@ -783,24 +787,25 @@ proc matchKnownHost(s: SshSession, pubkey: array[32, byte]): bool =
     return true
   return false
 
-proc verifyHostKey(s: var SshSession, pubkey: array[32, byte],
-    ksBlob: seq[byte]): bool =
+proc verifyHostKey(s: var SshSession, ksBlob: seq[byte]): bool =
   ## Client host-key policy shared by initial KEX and rekey (host keys
-  ## MAY change on rekey per §9, so re-verify every time).
+  ## MAY change on rekey per §9, so re-verify every time). Matches and
+  ## callbacks see the algorithm and the full key blob.
+  let alg = hostKeyAlg(ksBlob)
   case s.verifyMode
   of vmAutoTrust:
     return true
   of vmStrict:
-    if s.matchKnownHost(pubkey):
+    if s.matchKnownHost(alg, ksBlob):
       return true
     if s.onHostKey != nil:
-      return s.onHostKey(s.peerHost, s.peerPort, HostKeyEd25519, pubkey)
+      return s.onHostKey(s.peerHost, s.peerPort, alg, ksBlob)
     return false
   of vmTofu:
-    if s.matchKnownHost(pubkey):
+    if s.matchKnownHost(alg, ksBlob):
       return true
     if s.onHostKey != nil:
-      return s.onHostKey(s.peerHost, s.peerPort, HostKeyEd25519, pubkey)
+      return s.onHostKey(s.peerHost, s.peerPort, alg, ksBlob)
     # Without a callback/storage hook, fall back to legacy autoTrust flag
     # so existing tests keep working; real apps should set onHostKey.
     return s.autoTrust
@@ -904,6 +909,32 @@ proc handleKexDhInit(s: var SshSession, payload: openArray[byte],
   else:
     s.stage = stNewKeys
 
+proc verifyHostSig(ksBlob, sigBlob: openArray[byte], H: openArray[byte],
+    hkName: string) =
+  ## Verify a KEXDH_REPLY host signature, dispatching on the signature
+  ## algorithm. rsa-sha2-* must match the negotiated hostkey name;
+  ## anything else fails closed.
+  let (sigAlg, sigBytes) = parseSigBlob(sigBlob)
+  case sigAlg
+  of HostKeyEd25519:
+    let pub = parsePubBlob(ksBlob)
+    var sig: array[EdSigLen, byte]
+    if sigBytes.len != EdSigLen:
+      raise newException(SshSessionError, "ssh session: bad ed25519 signature length")
+    copyMem(addr sig[0], unsafeAddr sigBytes[0], EdSigLen)
+    if not edVerify(pub, H, sig):
+      raise newException(SshSessionError, "ssh session: host signature invalid")
+  of RsaSigSha256, RsaSigSha512:
+    if sigAlg != hkName:
+      raise newException(SshSessionError,
+        "ssh session: signature algorithm " & sigAlg & " != negotiated " & hkName)
+    let (e, n) = parseRsaPubBlob(ksBlob)
+    if not rsaVerify(e, n, H, sigBytes, sigAlg == RsaSigSha512):
+      raise newException(SshSessionError, "ssh session: host signature invalid")
+  else:
+    raise newException(SshSessionError,
+      "ssh session: unsupported signature algorithm " & sigAlg)
+
 proc handleKexDhReply(s: var SshSession, payload: openArray[byte],
     events: var seq[SessionEvent]) =
   ## Client side: verify hostkey + signature, send NEWKEYS. Branches on kex.
@@ -911,13 +942,13 @@ proc handleKexDhReply(s: var SshSession, payload: openArray[byte],
   if r.readByte() != MsgKexDhReply:
     raise newException(SshSessionError, "ssh session: not a KEXDH_REPLY")
   let ksBlob = r.readString()
-  let pub = parsePubBlob(ksBlob)
-  if not s.verifyHostKey(pub, ksBlob):
+  if not s.verifyHostKey(ksBlob):
     raise newException(SshSessionError, "ssh session: untrusted host key")
   let isRekey = s.stage == stOpen
   let (vC, vS, initC, initS) =
     if isRekey: s.rekeyRoles() else: s.kexRoles()
   let kexName = if isRekey: s.pendingKexName else: s.kexName
+  let hkName = if isRekey: s.pendingHostKeyName else: s.hostKeyName
   if kexName == KexGroup14Sha256:
     let fRaw = r.readMpint()
     let sigBlob = r.readString()
@@ -928,9 +959,7 @@ proc handleKexDhReply(s: var SshSession, payload: openArray[byte],
     let shared = dhShared(f, s.dhPriv, prime)
     let e = dhPublic(s.dhPriv, prime)
     let H = dhExchangeHash(vC, vS, initC, initS, ksBlob, e, f, shared)
-    let sig = parseSignature(sigBlob)
-    if not edVerify(pub, H, sig):
-      raise newException(SshSessionError, "ssh session: host signature invalid")
+    verifyHostSig(ksBlob, sigBlob, H, hkName)
     if isRekey:
       s.pendingK = shared
       s.pendingH = H
@@ -950,9 +979,7 @@ proc handleKexDhReply(s: var SshSession, payload: openArray[byte],
     let shared = x25519SharedMpint(s.ephLocal.priv, s.ephPeer)
     let H = curve25519ExchangeHash(vC, vS, initC, initS, ksBlob,
       s.ephLocal.pub, s.ephPeer, shared)
-    let sig = parseSignature(sigBlob)
-    if not edVerify(pub, H, sig):
-      raise newException(SshSessionError, "ssh session: host signature invalid")
+    verifyHostSig(ksBlob, sigBlob, H, hkName)
     if isRekey:
       s.pendingK = shared
       s.pendingH = H
