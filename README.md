@@ -54,7 +54,8 @@ Unknown message types get proper `UNIMPLEMENTED` replies.
 - Ciphers: `chacha20-poly1305@openssh.com`, `aes128-ctr`, `aes256-ctr`, `aes128-gcm@openssh.com`, `aes256-gcm@openssh.com`
 - MACs: `hmac-sha2-256`, `hmac-sha2-512`, ETM variants of both (CTR ciphers; AEAD ciphers need no separate MAC)
 - Auth: `none`, `publickey` (`ssh-ed25519`), `password`
-- Channels: `session` with `exec`, `shell`, `env`, `pty-req`, `window-change`, `signal`, `subsystem`, data, EOF/close, `exit-status`/`exit-signal`
+- Channels: `session` with `exec`, `shell`, `env`, `pty-req`, `window-change`, `signal`, `subsystem`, data, EOF/close, `exit-status`/`exit-signal`;
+  local TCP forwarding (`direct-tcpip`, `ssh -L` shape)
 - SFTP: server and client, protocol v3 (the version OpenSSH speaks) plus
   OpenSSH extensions (`posix-rename`, `statvfs`/`fstatvfs`, `hardlink`,
   `fsync`, `lsetstat`, `limits`, `expand-path`, `copy-data`,
@@ -63,8 +64,8 @@ Unknown message types get proper `UNIMPLEMENTED` replies.
 - Compression: `none`
 
 Deliberately missing: legacy ciphers and MACs, RSA/ECDSA host keys,
-`keyboard-interactive` auth, forwarding. Modern-only is a design
-choice, not a gap.
+`keyboard-interactive` auth, remote/agent forwarding. Modern-only is a
+design choice, not a gap.
 
 ## Examples
 
@@ -507,7 +508,13 @@ gracefully when OpenSSH is missing. `examples/sftp_loopback.nim` and
 - [x] Session channels: open, exec, shell, env, pty-req, data, EOF/close, exit status and exit signal
 - [x] window-change and signal events plus senders
 - [x] Explicit subsystem authorization (no auto-accept, the app replies)
-- [ ] TCP forwarding (direct-tcpip, forwarded-tcpip)
+- [x] Local TCP forwarding (`ssh -L` shape): `direct-tcpip` open builder
+  and parser (RFC 4254 §7.2) with explicit confirm/deny, `ForwardBridge`
+  (`forward` module) binding a channel to a powpow socket both ways,
+  callback policy with default deny, half-close propagation (channel EOF
+  shuts the socket write side; target close delivers EOF + CLOSE),
+  window-stash overflow tears down instead of growing
+- [ ] Remote forwarding (`tcpip-forward`, `forwarded-tcpip`)
 - [ ] Agent forwarding
 
 ### SFTP
@@ -534,8 +541,8 @@ gracefully when OpenSSH is missing. `examples/sftp_loopback.nim` and
 
 - [x] Client and server with owned event loops (poll/run/close)
 - [x] Typed algorithm offers with forcing for constrained peers and tests
-- [x] 17 test suites covering handshake, ciphers, auth, channels, rekeying, keepalive, SFTP, SFTP client/extensions, and Match rules
-- [x] OpenSSH interop both ways: system ssh against our server, our client against sshd, system sftp against our server, our sftp client against sftp-server
+- [x] 18 test suites covering handshake, ciphers, auth, channels, rekeying, keepalive, SFTP, SFTP client/extensions, Match rules, and TCP forwarding
+- [x] OpenSSH interop both ways: system ssh against our server, our client against sshd, system sftp against our server, our sftp client against sftp-server, system ssh -L through our server
 - [x] Offline loopback examples for exec and sftp (no sockets), plus an SFTP throughput bench
 - [x] README with working examples, CHANGELOG, LICENSE
 - [x] Memory-flat bulk transfer: bounded send stash, window re-grant, single-buffer CTR crypto, SFTP throughput bench

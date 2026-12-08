@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- TCP forwarding, slice A (`ssh -L` shape): `openDirectTcpipChannel`
+  builder + `direct-tcpip` parser (RFC 4254 §7.2) in `channel` with
+  explicit `confirmChannel`/`denyChannel` (no auto-confirm; OPEN_FAILURE
+  reasons surface on `cevOpenFailure.status`), unknown channel types
+  (e.g. `forwarded-tcpip`) refused cleanly without raising. New
+  `forward` module: `ForwardBridge` pumps (channel <-> powpow socket,
+  EOF half-close via socket shutdown, target close delivers EOF+CLOSE,
+  shut-window overflow tears down instead of growing past
+  `MaxPendingSend`), `serveDirectTcpip` (callback policy, default deny;
+  dial failure denies with connect-failed). New `test_forward` suite
+  (codec, policy, bridge, live loopback echo incl. EOF chain) and
+  interop case E (system `ssh -L` through our server, echo round trip);
+  `examples/fwd_loopback.nim`.
+  Known limitation: powpow discards socket bytes arriving after our
+  SHUT_WR, so a target that replies only after observing EOF loses its
+  reply. Remote forwarding (`tcpip-forward`/`forwarded-tcpip`) deferred.
 - SFTP client compliance: id-matched replies (`packetId`/`expectResponse`;
   pipelined responses resolve independently, mismatches raise instead of
   misattributing), `SftpError` instead of `doAssert` on all client paths,

@@ -12,6 +12,7 @@ import nssh/sftp_client
 import nssh/sftp_async
 import nssh/sftp_match
 import nssh/wire
+import nssh/forward
 import nssh/client
 import nssh/server
 
@@ -29,5 +30,6 @@ export sftp_client
 export sftp_async
 export sftp_match
 export wire
+export forward
 export client
 export server

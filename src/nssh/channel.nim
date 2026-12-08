@@ -73,7 +73,7 @@ type
     cevOpened, cevOpenFailure, cevData, cevExtendedData, cevEof, cevClose,
     cevExec, cevShell, cevEnv, cevPty, cevExitStatus, cevExitSignal,
     cevWindowChange, cevSignal, cevSubsystem, cevWindowAdjust,
-    cevRequestOk, cevRequestFail, cevGlobalRequest
+    cevRequestOk, cevRequestFail, cevGlobalRequest, cevDirectTcpip
 
   ChanEvent* = object
     kind*: ChanEventKind
@@ -82,11 +82,16 @@ type
     dataType*: uint32
     text*: string
     text2*: string
-    status*: uint32
+    status*: uint32 ## exit-status, WINDOW_ADJUST inc, or OPEN_FAILURE
+      ## reason on cevOpenFailure
     cols*: uint32
     rows*: uint32
     widthPx*: uint32
     heightPx*: uint32
+    fwdHost*: string ## direct-tcpip target host
+    fwdPort*: uint32 ## direct-tcpip target port
+    originHost*: string ## direct-tcpip originator address
+    originPort*: uint32 ## direct-tcpip originator port
 
   ChannelMux* = object
     isServer*: bool
@@ -124,6 +129,59 @@ proc openSessionChannel*(m: var ChannelMux): uint32 =
   w.writeUint32(DefaultMaxPacket)
   m.outbox.add(w.toBytes())
   result = id
+
+proc openDirectTcpipChannel*(m: var ChannelMux, host: string, port: int,
+    originHost = "127.0.0.1", originPort = 0): uint32 =
+  ## Client: open a direct-tcpip channel (RFC 4254 §7.2, `ssh -L` shape).
+  ## Returns the local id; the server replies OPEN_CONFIRMATION (cevOpened)
+  ## or OPEN_FAILURE (cevOpenFailure with the reason in `status`).
+  let id = m.nextId
+  inc m.nextId
+  m.channels[id] = Channel(localId: id, localWindow: DefaultWindow,
+    localMaxPkt: DefaultMaxPacket, state: chOpening)
+  var w = initWriter()
+  w.writeByte(MsgChannelOpen)
+  w.writeString("direct-tcpip")
+  w.writeUint32(id)
+  w.writeUint32(DefaultWindow)
+  w.writeUint32(DefaultMaxPacket)
+  w.writeString(host)
+  w.writeUint32(uint32(port))
+  w.writeString(originHost)
+  w.writeUint32(uint32(originPort))
+  m.outbox.add(w.toBytes())
+  result = id
+
+proc confirmChannel*(m: var ChannelMux, id: uint32) =
+  ## Server: accept a pending (chOpening) channel open, e.g. direct-tcpip
+  ## after the policy check and target dial succeed.
+  var c = m.get(id)
+  if c.state != chOpening or not c.hasRemote:
+    raise newException(SshChannelError, "ssh channel: nothing to confirm")
+  var w = initWriter()
+  w.writeByte(MsgChannelOpenConfirmation)
+  w.writeUint32(c.remoteId)
+  w.writeUint32(c.localId)
+  w.writeUint32(DefaultWindow)
+  w.writeUint32(DefaultMaxPacket)
+  m.outbox.add(w.toBytes())
+  c.state = chOpen
+  m.channels[id] = c
+
+proc denyChannel*(m: var ChannelMux, id: uint32, reason = OpenAdminProhibited,
+    description = "prohibited") =
+  ## Server: refuse a pending (chOpening) channel open with OPEN_FAILURE.
+  var c = m.get(id)
+  if c.state != chOpening or not c.hasRemote:
+    raise newException(SshChannelError, "ssh channel: nothing to deny")
+  var w = initWriter()
+  w.writeByte(MsgChannelOpenFailure)
+  w.writeUint32(c.remoteId)
+  w.writeUint32(reason)
+  w.writeString(description)
+  w.writeString("")
+  m.outbox.add(w.toBytes())
+  m.channels.del(id)
 
 proc sendRequest(m: var ChannelMux, id: uint32, name: string, wantReply: bool,
                  body: proc(w: var Writer) {.closure.} = nil) =
@@ -406,9 +464,45 @@ proc feedInner(m: var ChannelMux, payload: openArray[byte],
     let sender = r.readUint32()
     let win = r.readUint32()
     let maxpkt = r.readUint32()
-    if not r.isExhausted():
-      raise newException(SshChannelError, "ssh channel: OPEN trailing bytes")
-    if typ != "session":
+    case typ
+    of "session":
+      if not r.isExhausted():
+        raise newException(SshChannelError, "ssh channel: OPEN trailing bytes")
+      let id = m.nextId
+      inc m.nextId
+      m.channels[id] = Channel(localId: id, remoteId: sender, hasRemote: true,
+        localWindow: DefaultWindow, localMaxPkt: DefaultMaxPacket,
+        remoteWindow: win, remoteMaxPkt: maxpkt, state: chOpen)
+      var w = initWriter()
+      w.writeByte(MsgChannelOpenConfirmation)
+      w.writeUint32(sender)
+      w.writeUint32(id)
+      w.writeUint32(DefaultWindow)
+      w.writeUint32(DefaultMaxPacket)
+      m.outbox.add(w.toBytes())
+      result.add(ChanEvent(kind: cevOpened, localId: id))
+    of "direct-tcpip":
+      # RFC 4254 §7.2: host/port to connect plus originator address/port.
+      # No auto-confirm: the app policy-checks (and dials) first, then
+      # answers with confirmChannel/denyChannel.
+      let host = r.readStringStr()
+      let port = r.readUint32()
+      let origHost = r.readStringStr()
+      let origPort = r.readUint32()
+      if not r.isExhausted():
+        raise newException(SshChannelError, "ssh channel: OPEN trailing bytes")
+      let id = m.nextId
+      inc m.nextId
+      m.channels[id] = Channel(localId: id, remoteId: sender, hasRemote: true,
+        localWindow: DefaultWindow, localMaxPkt: DefaultMaxPacket,
+        remoteWindow: win, remoteMaxPkt: maxpkt, state: chOpening)
+      result.add(ChanEvent(kind: cevDirectTcpip, localId: id, fwdHost: host,
+        fwdPort: port, originHost: origHost, originPort: origPort))
+    else:
+      # Unknown type (e.g. forwarded-tcpip, x11): the type-specific tail
+      # is opaque to us — ignore it and refuse cleanly. Never raise
+      # here: a peer request we simply don't serve must not kill the
+      # connection's poll loop.
       var w = initWriter()
       w.writeByte(MsgChannelOpenFailure)
       w.writeUint32(sender)
@@ -417,19 +511,6 @@ proc feedInner(m: var ChannelMux, payload: openArray[byte],
       w.writeString("")
       m.outbox.add(w.toBytes())
       return
-    let id = m.nextId
-    inc m.nextId
-    m.channels[id] = Channel(localId: id, remoteId: sender, hasRemote: true,
-      localWindow: DefaultWindow, localMaxPkt: DefaultMaxPacket,
-      remoteWindow: win, remoteMaxPkt: maxpkt, state: chOpen)
-    var w = initWriter()
-    w.writeByte(MsgChannelOpenConfirmation)
-    w.writeUint32(sender)
-    w.writeUint32(id)
-    w.writeUint32(DefaultWindow)
-    w.writeUint32(DefaultMaxPacket)
-    m.outbox.add(w.toBytes())
-    result.add(ChanEvent(kind: cevOpened, localId: id))
   of MsgChannelOpenConfirmation:
     let recipient = r.readUint32()
     var c = m.get(recipient)
@@ -446,12 +527,13 @@ proc feedInner(m: var ChannelMux, payload: openArray[byte],
     result.add(ChanEvent(kind: cevOpened, localId: recipient))
   of MsgChannelOpenFailure:
     let recipient = r.readUint32()
-    discard r.readUint32() # reason
+    let reason = r.readUint32()
     discard r.readStringStr() # description
     discard r.readStringStr() # language
     if recipient in m.channels:
       m.channels.del(recipient)
-    result.add(ChanEvent(kind: cevOpenFailure, localId: recipient))
+    result.add(ChanEvent(kind: cevOpenFailure, localId: recipient,
+      status: reason))
   of MsgChannelWindowAdjust:
     let recipient = r.readUint32()
     let inc = r.readUint32()
