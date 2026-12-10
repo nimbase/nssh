@@ -225,6 +225,7 @@ proc runOurClientOnSshd(kexAlgo, cipher: string, mac = ""): bool =
     "PasswordAuthentication no\n" &
     "PubkeyAuthentication yes\n" &
     "ChallengeResponseAuthentication no\n" &
+    "StrictModes no\n" &  # fixtures live under world-writable /tmp; we test our client, not sshd perms
     "UsePAM no\n" &
     "HostKeyAlgorithms ssh-ed25519\n" &
     "PubkeyAcceptedAlgorithms ssh-ed25519\n"
@@ -516,6 +517,7 @@ proc runOurSftpClientOnSshd(): bool =
     "PasswordAuthentication no\n" &
     "PubkeyAuthentication yes\n" &
     "ChallengeResponseAuthentication no\n" &
+    "StrictModes no\n" &  # fixtures live under world-writable /tmp; we test our client, not sshd perms
     "UsePAM no\n"
   if sftpSrv.len > 0:
     cfg.add("Subsystem sftp " & sftpSrv & "\n")
@@ -906,34 +908,45 @@ proc runSshForwardOnOurServer(): bool =
     # Phase 2: drive the forwarded echo with an event-driven local
     # client (a blocking stdlib recv would stall the server pump, and
     # timeout-recv drops partially-read bytes on TimeoutError).
+    # The -L listener comes up asynchronously post-auth, so dial with
+    # retries until the first successful connect (or the deadline).
     var gotLocal: seq[byte] = @[]
     var localDone = false
     var localErr = ""
-    srv.loop.connect("127.0.0.1", listenPort,
-      onConnect = proc(conn: Connection) =
-        discard conn.send("hello-fwd\n"),
-      onData = proc(conn: Connection, data: openArray[byte]) =
-        let off = gotLocal.len
-        gotLocal.setLen(off + data.len)
-        if data.len > 0:
-          copyMem(addr gotLocal[off], unsafeAddr data[0], data.len)
-        if gotLocal == @[byte('h'), byte('e'), byte('l'), byte('l'),
-            byte('o'), byte('-'), byte('f'), byte('w'), byte('d'),
-            byte('\n')]:
-          localDone = true
-          try: conn.close()
-          except CatchableError: discard
-      ,
-      onClose = proc(conn: Connection) =
-        discard
-      ,
-      onError = proc(err: string) =
-        localErr = err
-    )
+    var dialing = false
+    proc dialOrigin() =
+      if localDone or dialing:
+        return
+      dialing = true
+      srv.loop.connect("127.0.0.1", listenPort,
+        onConnect = proc(conn: Connection) =
+          dialing = false
+          discard conn.send("hello-fwd\n"),
+        onData = proc(conn: Connection, data: openArray[byte]) =
+          let off = gotLocal.len
+          gotLocal.setLen(off + data.len)
+          if data.len > 0:
+            copyMem(addr gotLocal[off], unsafeAddr data[0], data.len)
+          if gotLocal == @[byte('h'), byte('e'), byte('l'), byte('l'),
+              byte('o'), byte('-'), byte('f'), byte('w'), byte('d'),
+              byte('\n')]:
+            localDone = true
+            try: conn.close()
+            except CatchableError: discard
+        ,
+        onClose = proc(conn: Connection) =
+          if not localDone:
+            dialing = false # dropped before reply: allow another attempt
+        ,
+        onError = proc(err: string) =
+          dialing = false
+          localErr = err
+      )
     while authed and not localDone and epochTime() - t0 < 30:
       srv.poll(25)
       if sshProc.peekExitCode() != -1:
         break
+      dialOrigin()
     got = cast[string](gotLocal)
     let code = sshProc.peekExitCode()
     if code != -1:
@@ -1111,6 +1124,7 @@ proc runOurRemoteForwardOnSshd(): bool =
     "PasswordAuthentication no\n" &
     "PubkeyAuthentication yes\n" &
     "ChallengeResponseAuthentication no\n" &
+    "StrictModes no\n" &  # fixtures live under world-writable /tmp; we test our client, not sshd perms
     "UsePAM no\n")
   let sshdBin = findExe("sshd")
   doAssert sshdBin != ""
@@ -1240,25 +1254,38 @@ proc runOurRemoteForwardOnSshd(): bool =
       var back: seq[byte] = @[]
       var gotIt = false
       var origErr = ""
-      cli.loop.connect("127.0.0.1", boundPort,
-        onConnect = proc(conn: Connection) =
-          discard conn.send(want),
-        onData = proc(conn: Connection, data: openArray[byte]) =
-          let off = back.len
-          back.setLen(off + data.len)
-          if data.len > 0:
-            copyMem(addr back[off], unsafeAddr data[0], data.len)
-          if back == want:
-            gotIt = true
-            try: conn.close()
-            except CatchableError: discard
-        ,
-        onError = proc(err: string) =
-          origErr = err
-      )
+      var dialing = false
+      # sshd confirms before (or as) it listens; retry until connected.
+      proc dialOrigin() =
+        if gotIt or dialing:
+          return
+        dialing = true
+        cli.loop.connect("127.0.0.1", boundPort,
+          onConnect = proc(conn: Connection) =
+            dialing = false
+            discard conn.send(want),
+          onData = proc(conn: Connection, data: openArray[byte]) =
+            let off = back.len
+            back.setLen(off + data.len)
+            if data.len > 0:
+              copyMem(addr back[off], unsafeAddr data[0], data.len)
+            if back == want:
+              gotIt = true
+              try: conn.close()
+              except CatchableError: discard
+          ,
+          onClose = proc(conn: Connection) =
+            if not gotIt:
+              dialing = false
+          ,
+          onError = proc(err: string) =
+            dialing = false
+            origErr = err
+        )
       for _ in 0 ..< 240:
         cli.poll(25)
-        if gotIt or origErr.len > 0:
+        dialOrigin()
+        if gotIt:
           break
       if not gotIt:
         fail("no echo (origErr=" & origErr & ")")
@@ -1327,6 +1354,7 @@ proc runOurClientOnRsaSshd(): bool =
     "PasswordAuthentication no\n" &
     "PubkeyAuthentication yes\n" &
     "ChallengeResponseAuthentication no\n" &
+    "StrictModes no\n" &  # fixtures live under world-writable /tmp; we test our client, not sshd perms
     "UsePAM no\n" &
     "HostKeyAlgorithms rsa-sha2-512,rsa-sha2-256\n" &
     "PubkeyAcceptedAlgorithms ssh-ed25519\n")
