@@ -6,3 +6,14 @@ testresults/
 /tests/*
 !/tests/*.nim
 !/tests/*.nims
+clue.lock
+/example_server
+/examples/example_client
+/examples/example_server
+/examples/exec_loopback
+/examples/sftp_loopback
+/examples/fwd_loopback
+/examples/fwd_rloopback
+/examples/sftp_client_loopback
+/examples/sftp_stream
+/examples/bench_sftp

@@ -14,14 +14,16 @@
 
 
 > [!NOTE]
-> Pure Nim SSH-2.0 with no C code and no OpenSSL. Async networking comes
-> from [`powpow`](https://github.com/openpeeps/powpow), crypto from
-> [`nimcypher`](https://github.com/nimbase/nimcypher). Modern algorithms
-> only. **Experimental software!**
+> Pure Nim SSH-2.0. Async networking comes from
+> [`powpow`](https://github.com/openpeeps/powpow), most crypto from
+> [`nimcypher`](https://github.com/nimbase/nimcypher). RSA signing and
+> verification use OpenSSL by default (via powpow's compile-time-linked
+> bindings), with a pure-Nim nimcypher backend behind
+> `-d:nsshPureRsa`. Modern algorithms only. **Experimental software!**
 
 ## Key Features
 
-- Pure Nim, no C dependencies, no OpenSSL
+- Pure Nim core; RSA backend selectable at compile time (OpenSSL default, pure-Nim fallback with `-d:nsshPureRsa`)
 - Server and client built on top of the PowPow event library, each owning its event loop
 - Memory-flat transfers: single-buffer packet crypto, bounded per-channel send stash,<br>
   streaming SFTP uploads and downloads (bench: 64 MB at ~100 MB/s under 4 MB peak RSS)
@@ -50,10 +52,10 @@ Unknown message types get proper `UNIMPLEMENTED` replies.
 ## Supported algorithms
 
 - Key exchange: `curve25519-sha256`, `diffie-hellman-group14-sha256`
-- Host keys: `ssh-ed25519`
+- Host keys: `ssh-ed25519`, `ssh-rsa` (`rsa-sha2-256`/`rsa-sha2-512` sign + verify on both backends; OpenSSH private-key loading)
 - Ciphers: `chacha20-poly1305@openssh.com`, `aes128-ctr`, `aes256-ctr`, `aes128-gcm@openssh.com`, `aes256-gcm@openssh.com`
 - MACs: `hmac-sha2-256`, `hmac-sha2-512`, ETM variants of both (CTR ciphers; AEAD ciphers need no separate MAC)
-- Auth: `none`, `publickey` (`ssh-ed25519`), `password`
+- Auth: `none`, `publickey` (`ssh-ed25519`, `rsa-sha2-256`/`rsa-sha2-512`), `password`
 - Channels: `session` with `exec`, `shell`, `env`, `pty-req`, `window-change`, `signal`, `subsystem`, data, EOF/close, `exit-status`/`exit-signal`;
   local and remote TCP forwarding (`direct-tcpip`/`forwarded-tcpip`, `ssh -L`/`-R` shapes)
 - SFTP: server and client, protocol v3 (the version OpenSSH speaks) plus
@@ -63,7 +65,7 @@ Unknown message types get proper `UNIMPLEMENTED` replies.
   `IoStream` streaming transfers
 - Compression: `none`
 
-Deliberately missing: legacy ciphers and MACs, RSA/ECDSA host keys,
+Deliberately missing: legacy ciphers and MACs, ECDSA host keys,
 `keyboard-interactive` auth, remote/agent forwarding. Modern-only is a
 design choice, not a gap.
 
@@ -469,7 +471,7 @@ requests (the `sftp-server -P` equivalent).
 clue test
 ```
 
-15 suites cover handshake, ciphers, auth, channels, rekeying,
+19 suites cover handshake, ciphers, auth, channels, rekeying,
 keepalive, SFTP, and Match rules. `tests/test_interop.nim` additionally
 runs system `ssh` against our server, our client against system `sshd`,
 and system `sftp` against our SFTP server. Interop tests skip
@@ -484,11 +486,11 @@ gracefully when OpenSSH is missing. `examples/sftp_loopback.nim` and
 - [x] Key exchange: curve25519-sha256, diffie-hellman-group14-sha256
 - [x] Ciphers: chacha20-poly1305, AES-CTR (128/256), AES-GCM (128/256)
 - [x] MACs: hmac-sha2-256/512 plus ETM variants
-- [x] Host keys: ssh-ed25519 (generate, sign, verify, authorized_keys, fingerprints)
+- [x] Host keys: ssh-ed25519 (generate, sign, verify, authorized_keys, fingerprints) and ssh-rsa (below)
 - [x] Independent C2S/S2C cipher and MAC negotiation (RFC 4253 section 7.1)
 - [x] OpenSSH framing fixes: ETM clear-length CTR packets, GCM nonce from the full KEX IV
 - [x] Session state machine: handshake, NEWKEYS, encrypted transport, disconnect
-- [x] Auth methods none, publickey (ed25519), and password, client and server
+- [x] Auth methods none, publickey (ed25519 and rsa-sha2-256/512), and password, client and server
 - [x] Terrapin mitigation: strict-kex indicators (`kex-strict-c/s-v00@openssh.com`) with sequence-number reset to zero at NEWKEYS
 - [x] Extension negotiation: `ext-info-c` indicator, EXT_INFO (type 7) parse and emit, `server-sig-algs` advertisement
 - [x] Known-hosts verification with strict and trust-on-first-use modes
@@ -524,8 +526,8 @@ gracefully when OpenSSH is missing. `examples/sftp_loopback.nim` and
 - [x] SYMLINK wire order follows OpenSSH (target then link, PROTOCOL §4.1)
 - [x] Client and server with owned event loops (poll/run/close)
 - [x] Typed algorithm offers with forcing for constrained peers and tests
-- [x] 18 test suites covering handshake, ciphers, auth, channels, rekeying, keepalive, SFTP, SFTP client/extensions, Match rules, and TCP forwarding
-- [x] OpenSSH interop both ways: system ssh against our server, our client against sshd, system sftp against our server, our sftp client against sftp-server, system ssh -L/-R through our server, our client requesting -R from sshd
+- [x] 19 test suites covering handshake, ciphers, auth, channels, rekeying, keepalive, SFTP, SFTP client/extensions, Match rules, and TCP forwarding
+- [x] OpenSSH interop both ways: system ssh against our server, our client against sshd, system sftp against our server, our sftp client against sftp-server, system ssh -L/-R through our server, our client requesting -R from sshd, RSA host-key signing proven by system ssh (I), RSA userauth both directions (J)
 - [x] Offline loopback examples for exec, sftp and forwarding (no sockets), plus an SFTP throughput bench
 - [x] Memory-flat bulk transfer: bounded send stash, window re-grant, single-buffer CTR crypto, SFTP throughput bench
 
@@ -536,10 +538,13 @@ gracefully when OpenSSH is missing. `examples/sftp_loopback.nim` and
   signatures (PKCS#1 v1.5), OpenSSL backend by default with a pure-Nim
   nimcypher backend behind `-d:nsshPureRsa`, wired into KEXDH
   verification and blob-based known-hosts pinning
-- [ ] RSA host-key signing: server offers `ssh-rsa`, signs with
-  `rsa-sha2-256/512` (both backends)
+- [x] RSA host-key signing: server offers `ssh-rsa` (alone or beside
+  ed25519 on one server), signs `rsa-sha2-256/512` on both backends;
+  keys generate in memory or load from unencrypted OpenSSH private
+  key files (`loadRsaPrivateKey`)
+- [x] RSA user authentication: client signs rsa-sha2-256/512 (with
+  fallback), server verifies; EXT_INFO advertises all three sig-algs
 - [ ] More host keys: ECDSA
-- [ ] server-sig-algs extension
 - [ ] Opt-in compression through nim-zlib (including delayed zlib@openssh.com)
 - [ ] keyboard-interactive authentication
 - [ ] OpenSSH certificates
@@ -547,7 +552,7 @@ gracefully when OpenSSH is missing. `examples/sftp_loopback.nim` and
 - [ ] SFTP v4 to v6 as negotiated deltas
 - [ ] GCM/chacha single-buffer pass (needs allocator-aware nimcypher APIs)
 - [ ] Throughput benchmarks across all ciphers
-- [ ] CI running the full suite
+- [x] CI running the full suite (Ubuntu + macOS arm64/intel)
 - [ ] 0.2.0 release
 
 Deliberately out, on purpose: CBC, 3DES, SHA-1 MACs.
