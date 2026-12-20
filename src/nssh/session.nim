@@ -112,8 +112,10 @@ type
     ephPeer*: array[32, byte]
     dhPriv*: seq[byte]       ## our DH private (group14), generated at init
     dhPeer*: seq[byte]       ## peer's e/f mpint payload as received
-    hostKey*: EdKeyPair      ## server signing key
+    hostKey*: EdKeyPair      ## server ed25519 signing key
     hasHostKey*: bool
+    rsaHostKey*: RsaKeyPair  ## server RSA signing key (optional)
+    hasRsaHostKey*: bool
     autoTrust*: bool         ## client: accept unknown host keys (tests)
     verifyMode*: VerifyMode
     knownHosts*: seq[KnownHostEntry]
@@ -223,24 +225,46 @@ proc initClient*(autoTrust = false): SshSession =
   result.policy = defaultRekeyPolicy()
   result.initRekeyAccounting()
 
-proc initServer*(hostKey: EdKeyPair): SshSession =
+proc setRsaHostKey*(s: var SshSession, key: RsaKeyPair) =
+  ## Install/replace the server RSA host key and extend the offer with
+  ## rsa-sha2-256/512 (once, in that order).
+  s.rsaHostKey = key
+  s.hasRsaHostKey = true
+  for alg in [RsaSigSha256, RsaSigSha512]:
+    if alg notin s.hostKeyOffer:
+      s.hostKeyOffer.add(alg)
+
+proc initServerBase(): SshSession =
   result.role = rServer
   result.stage = stVersion
   result.vLocal = SshVersion
   result.kexOffer = @[KexCurve25519Sha256, KexGroup14Sha256]
-  result.hostKeyOffer = @[HostKeyEd25519]
   result.cipherOffer = @[ckChacha20Poly1305, ckAes128Ctr, ckAes256Ctr,
                          ckAes128Gcm, ckAes256Gcm]
   result.macOffer = @[mkHmacSha256, mkHmacSha512,
                       mkHmacSha256Etm, mkHmacSha512Etm]
   result.ephLocal = x25519GenKey()
   result.dhPriv = dhPrivate()
-  result.hostKey = hostKey
-  result.hasHostKey = true
   result.verifyMode = vmAutoTrust
   result.keepalivePayload = "nssh"
   result.policy = defaultRekeyPolicy()
   result.initRekeyAccounting()
+
+proc initServer*(hostKey: EdKeyPair): SshSession =
+  result = initServerBase()
+  result.hostKeyOffer = @[HostKeyEd25519]
+  result.hostKey = hostKey
+  result.hasHostKey = true
+
+proc initServer*(rsaHostKey: RsaKeyPair): SshSession =
+  result = initServerBase()
+  result.hostKeyOffer = @[RsaSigSha256, RsaSigSha512]
+  result.rsaHostKey = rsaHostKey
+  result.hasRsaHostKey = true
+
+proc initServer*(hostKey: EdKeyPair, rsaHostKey: RsaKeyPair): SshSession =
+  result = initServer(hostKey)
+  result.setRsaHostKey(rsaHostKey)
 
 proc takeOutbox*(s: var SshSession): seq[seq[byte]] =
   result = s.outbox
@@ -842,18 +866,39 @@ proc sendNewKeys(s: var SshSession) =
   if s.role == rServer and s.peerExtInfoC:
     # First message under the new keys: our extension list. Queued via
     # Inner (bypasses the §7.1 rekey gate, like NEWKEYS itself).
-    s.sendPayloadInner(buildExtInfo(@[HostKeyEd25519]))
+    # server-sig-algs advertises *userauth* signature algorithms the
+    # server accepts (RFC 8308), not host-key algorithms (those ride
+    # KEXINIT): ssh-ed25519 plus rsa-sha2-256/512, matching AuthServer.
+    s.sendPayloadInner(buildExtInfo(
+      @[HostKeyEd25519, RsaSigSha256, RsaSigSha512]))
 
 proc handleKexDhInit(s: var SshSession, payload: openArray[byte],
     events: var seq[SessionEvent]) =
   ## Server side: peer key -> H, sign, reply + NEWKEYS. Branches on kex.
-  if not s.hasHostKey:
+  if not s.hasHostKey and not s.hasRsaHostKey:
     raise newException(SshSessionError, "ssh session: server has no host key")
   let isRekey = s.stage == stOpen
   let (vC, vS, initC, initS) =
     if isRekey: s.rekeyRoles() else: s.kexRoles()
   let kexName = if isRekey: s.pendingKexName else: s.kexName
-  let ksBlob = encodePubBlob(s.hostKey.pubkey)
+  let hkName = if isRekey: s.pendingHostKeyName else: s.hostKeyName
+  # Host key blob + signature dispatch on the negotiated algorithm:
+  # ed25519 when negotiated, RSA (rsa-sha2-256/512) otherwise.
+  let ksBlob =
+    case hkName
+    of HostKeyEd25519:
+      if not s.hasHostKey:
+        raise newException(SshSessionError,
+          "ssh session: negotiated ssh-ed25519 but no ed25519 host key")
+      encodePubBlob(s.hostKey.pubkey)
+    of RsaSigSha256, RsaSigSha512:
+      if not s.hasRsaHostKey:
+        raise newException(SshSessionError,
+          "ssh session: negotiated " & hkName & " but no RSA host key")
+      rsaPubBlob(s.rsaHostKey)
+    else:
+      raise newException(SshSessionError,
+        "ssh session: unsupported negotiated hostkey " & hkName)
   var w = initWriter()
   w.writeByte(MsgKexDhReply)
   w.writeString(ksBlob)
@@ -899,8 +944,18 @@ proc handleKexDhInit(s: var SshSession, payload: openArray[byte],
       s.activateKeys()
     w.writeString(s.ephLocal.pub)
   let sigH = if isRekey: s.pendingH else: s.H
-  let sig = edSign(s.hostKey, sigH)
-  w.writeString(encodeSignature(sig))
+  let sigBlob =
+    case hkName
+    of HostKeyEd25519:
+      encodeSignature(edSign(s.hostKey, sigH))
+    of RsaSigSha256:
+      encodeSigBlob(RsaSigSha256, rsaSign(s.rsaHostKey, sigH, false))
+    of RsaSigSha512:
+      encodeSigBlob(RsaSigSha512, rsaSign(s.rsaHostKey, sigH, true))
+    else:
+      raise newException(SshSessionError,
+        "ssh session: unsupported negotiated hostkey " & hkName)
+  w.writeString(sigBlob)
   s.sendPayloadInner(w.toBytes())
   s.sendNewKeys()
   if isRekey:

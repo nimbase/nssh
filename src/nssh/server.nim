@@ -26,6 +26,9 @@ type
     loop*: Loop ## event loop owned by the server (created in newSshServer)
     tcp*: TcpServer
     hostKey*: EdKeyPair
+    hasEdHostKey*: bool
+    rsaHostKey*: RsaKeyPair
+    hasRsaHostKey*: bool
     conns*: Table[pointer, ServerConn]
     onReady*: proc(c: ServerConn) {.closure.}
     onPacket*: proc(c: ServerConn, msgType: byte, payload: seq[byte],
@@ -55,8 +58,14 @@ proc newSshServer*(hostKey: EdKeyPair, address: string, port: int,
                    onRekey: proc(c: ServerConn) {.closure.} = nil,
                    rekeyPolicy: RekeyPolicy = defaultRekeyPolicy(),
                    keepaliveIntervalMs = 0,
-                   idleTimeoutMs = 0): SshServer =
+                   idleTimeoutMs = 0,
+                   rsaHostKey: RsaKeyPair = RsaKeyPair()): SshServer =
+  ## Ed25519 host key server; pass `rsaHostKey` to also offer
+  ## rsa-sha2-256/512 (both keys on one server, signed per negotiation).
   result = SshServer(loop: newLoop(), hostKey: hostKey,
+                     hasEdHostKey: hostKey.pubkey != default(array[32, byte]),
+                     rsaHostKey: rsaHostKey,
+                     hasRsaHostKey: hasRsaKey(rsaHostKey),
                      conns: initTable[pointer, ServerConn](),
                      onReady: onReady, onPacket: onPacket,
                      onDisconnect: onDisconnect, onError: onError,
@@ -68,7 +77,13 @@ proc newSshServer*(hostKey: EdKeyPair, address: string, port: int,
   let offer = cipherOffer
   srv.tcp = newTcpServer(srv.loop,
     onAccept = proc(conn: Connection) =
-      var sc = ServerConn(conn: conn, session: initServer(srv.hostKey))
+      var sc = ServerConn(conn: conn,
+        session: (if srv.hasEdHostKey and srv.hasRsaHostKey:
+                    initServer(srv.hostKey, srv.rsaHostKey)
+                  elif srv.hasRsaHostKey:
+                    initServer(srv.rsaHostKey)
+                  else:
+                    initServer(srv.hostKey)))
       if offer.len > 0:
         sc.session.cipherOffer = offer
       if kexOffer.len > 0:
@@ -110,6 +125,27 @@ proc newSshServer*(hostKey: EdKeyPair, address: string, port: int,
     ,
   )
   srv.tcp.listen(address, port)
+
+proc newSshServer*(rsaHostKey: RsaKeyPair, address: string, port: int,
+                   onReady: proc(c: ServerConn) {.closure.} = nil,
+                   onPacket: proc(c: ServerConn, msgType: byte,
+                                  payload: seq[byte],
+                                  seqno: uint32) {.closure.} = nil,
+                   onDisconnect: proc(c: ServerConn, msg: string) {.closure.} = nil,
+                   onError: proc(c: ServerConn, msg: string) {.closure.} = nil,
+                   onClose: proc(c: ServerConn) {.closure.} = nil,
+                   cipherOffer: seq[CipherKind] = @[],
+                   kexOffer: seq[string] = @[],
+                   macOffer: seq[MacKind] = @[],
+                   onRekey: proc(c: ServerConn) {.closure.} = nil,
+                   rekeyPolicy: RekeyPolicy = defaultRekeyPolicy(),
+                   keepaliveIntervalMs = 0,
+                   idleTimeoutMs = 0): SshServer =
+  ## RSA-only host key server: offers rsa-sha2-256/512 and signs with
+  ## `rsaHostKey` (see `loadRsaPrivateKey` / `generateRsaKeyPair`).
+  newSshServer(default(EdKeyPair), address, port, onReady, onPacket,
+    onDisconnect, onError, onClose, cipherOffer, kexOffer, macOffer,
+    onRekey, rekeyPolicy, keepaliveIntervalMs, idleTimeoutMs, rsaHostKey)
 
 proc poll*(srv: SshServer, timeoutMs = 25) =
   ## Drive the server's owned event loop once, then keepalive timers.

@@ -1,6 +1,8 @@
-# SSH host/user keys: ssh-ed25519 blobs, RSA host keys (verify-only for
-# now; server signing lands next), signatures, authorized_keys lines,
-# OpenSSH fingerprints. Ed crypto via nimcypher true Ed25519 (SHA-512).
+# SSH host/user keys: ssh-ed25519 and RSA (sign + verify) blobs,
+# signatures, authorized_keys lines, OpenSSH fingerprints, and RSA
+# private-key generation/loading. Ed crypto via nimcypher true
+# Ed25519 (SHA-512). RSA backend: OpenSSL (default, via powpow's
+# compile-time-linked bindings) or pure nimcypher (-d:nsshPureRsa).
 
 import std/base64
 import std/sequtils
@@ -9,15 +11,15 @@ import std/strutils
 
 import nimcypher/algos/ed25519 as edAlgo
 import nimcypher/hash as hashApi
+import nimcypher/algos/rsa as rsaAlgo
+import nimcypher/algos/bigint_ext as rsaBigints
 import bigints
 
-when defined(nsshPureRsa):
-  # Pure-Nim RSA backend: no OpenSSL headers or libcrypto needed.
-  import nimcypher/algos/rsa as rsaAlgo
-  import nimcypher/algos/bigint_ext as rsaBigints
-else:
+when not defined(nsshPureRsa):
   # Default backend: OpenSSL via powpow's compile-time-linked bindings
   # (deterministic single TLS lib, unlike stdlib's dlopen wrapper).
+  # Generation and private-key parsing stay backend-neutral (pure Nim
+  # math over the same BE components).
   import powpow/net/tlsapi as tlsRsa
 
 import ./codec
@@ -39,6 +41,15 @@ type
     seed*: array[32, byte]   ## keep secret
     seckey*: array[64, byte] ## seed || pubkey, keep secret
     pubkey*: array[32, byte]
+
+  RsaKeyPair* = object
+    ## RSA private key as unsigned big-endian magnitudes. `p`/`q` feed
+    ## the pure backend's CRT signing; `d` feeds both backends.
+    n*: seq[byte]
+    e*: seq[byte]
+    d*: seq[byte] ## keep secret
+    p*: seq[byte] ## keep secret
+    q*: seq[byte] ## keep secret
 
 proc generateEdKey*(): EdKeyPair =
   let rnd = urandom(32)
@@ -143,11 +154,10 @@ proc encodeSigBlob*(alg: string, sig: openArray[byte]): seq[byte] =
   w.writeString(sig)
   result = w.toBytes()
 
-when defined(nsshPureRsa):
-  proc bigIntFromBytesBE(b: openArray[byte]): BigInt =
-    ## Unsigned big-endian bytes to BigInt (OS2IP), via nimcypher's
-    ## conversion so key math stays consistent with the verifying lib.
-    rsaBigints.fromBytesBE(b)
+proc bigIntFromBytesBE(b: openArray[byte]): BigInt =
+  ## Unsigned big-endian bytes to BigInt (OS2IP), via nimcypher's
+  ## conversion so key math stays consistent with the verifying lib.
+  rsaBigints.fromBytesBE(b)
 
 when defined(nsshPureRsa):
   proc rsaVerifyDigest(e, n, exchangeHash, sig: openArray[byte],
@@ -200,6 +210,195 @@ proc rsaVerify*(e, n: openArray[byte], exchangeHash: openArray[byte],
   ## raises SshKeyError on malformed input. Each backend hashes exactly
   ## once (OpenSSL takes a finished digest, nimcypher hashes internally).
   rsaVerifyDigest(e, n, exchangeHash, sig, sha512)
+
+# ── RSA private keys: construct, generate, sign, load ───────────────────────
+
+proc rsaKeyPair*(n, e, d, p, q: openArray[byte]): RsaKeyPair =
+  ## Build a key from unsigned BE magnitudes (leading zeros stripped).
+  ## Validates p*q == n so a mismatched key fails at construction.
+  result.n = mpintToUnsigned(n)
+  result.e = mpintToUnsigned(e)
+  result.d = mpintToUnsigned(d)
+  result.p = mpintToUnsigned(p)
+  result.q = mpintToUnsigned(q)
+  if result.n.len == 0 or result.e.len == 0 or result.d.len == 0 or
+      result.p.len == 0 or result.q.len == 0:
+    raise newException(SshKeyError, "ssh key: empty RSA parameter")
+  if bigIntFromBytesBE(result.p) * bigIntFromBytesBE(result.q) !=
+      bigIntFromBytesBE(result.n):
+    raise newException(SshKeyError, "ssh key: RSA p*q != n")
+
+proc generateRsaKeyPair*(bits = 2048): RsaKeyPair =
+  ## Fresh RSA key via nimcypher's generator (rejects < 2048 bits).
+  ## Backend-neutral: the components feed either signing backend.
+  let k = rsaAlgo.generateRsaKeyPair(bits)
+  result = RsaKeyPair(
+    n: rsaBigints.toBytesBETrimmed(k.n),
+    e: rsaBigints.toBytesBETrimmed(k.e),
+    d: rsaBigints.toBytesBETrimmed(k.d),
+    p: rsaBigints.toBytesBETrimmed(k.p),
+    q: rsaBigints.toBytesBETrimmed(k.q))
+
+proc rsaPubBlob*(key: RsaKeyPair): seq[byte] =
+  ## Public blob (string "ssh-rsa" || mpint e || mpint n) for `key`.
+  encodeRsaPubBlob(key.e, key.n)
+
+proc hasRsaKey*(key: RsaKeyPair): bool {.inline.} =
+  key.n.len > 0 and key.d.len > 0
+
+when defined(nsshPureRsa):
+  proc rsaSignDigest(key: RsaKeyPair, msg: openArray[byte],
+                     sha512: bool): seq[byte] =
+    if msg.len == 0:
+      raise newException(SshKeyError, "ssh key: empty RSA input")
+    var priv: rsaAlgo.RsaPrivateKey
+    try:
+      priv = rsaAlgo.rsaPrivateKey(bigIntFromBytesBE(key.n),
+        bigIntFromBytesBE(key.e), bigIntFromBytesBE(key.d),
+        bigIntFromBytesBE(key.p), bigIntFromBytesBE(key.q))
+    except ValueError as e:
+      raise newException(SshKeyError, "ssh key: bad RSA key: " & e.msg)
+    let h = if sha512: rsaAlgo.rhSha512 else: rsaAlgo.rhSha256
+    # pkcs1v15Sign hashes the message itself (EMSA-PKCS1-v1_5).
+    result = rsaAlgo.pkcs1v15Sign(priv, h, msg)
+else:
+  proc rsaSignDigest(key: RsaKeyPair, msg: openArray[byte],
+                     sha512: bool): seq[byte] =
+    if msg.len == 0:
+      raise newException(SshKeyError, "ssh key: empty RSA input")
+    # RSA_sign takes the finished digest: hash the message here.
+    let digest: seq[byte] =
+      if sha512: @(hashApi.sha512(msg))
+      else: @(hashApi.sha256(msg))
+    var rsa = tlsRsa.RSA_new()
+    if rsa == nil:
+      raise newException(SshKeyError, "ssh key: RSA allocation failed")
+    var bnN = tlsRsa.BN_bin2bn(unsafeAddr key.n[0], key.n.len.cint, nil)
+    var bnE = tlsRsa.BN_bin2bn(unsafeAddr key.e[0], key.e.len.cint, nil)
+    var bnD = tlsRsa.BN_bin2bn(unsafeAddr key.d[0], key.d.len.cint, nil)
+    if bnN == nil or bnE == nil or bnD == nil or
+        tlsRsa.RSA_set0_key(rsa, bnN, bnE, bnD) != 1:
+      # Ownership transfers only on RSA_set0_key success; on failure
+      # free the BIGNUMs ourselves (double-free safe: success path
+      # leaves them owned by `rsa`).
+      if bnN != nil: tlsRsa.BN_free(bnN)
+      if bnE != nil: tlsRsa.BN_free(bnE)
+      if bnD != nil: tlsRsa.BN_free(bnD)
+      tlsRsa.RSA_free(rsa)
+      raise newException(SshKeyError, "ssh key: bad RSA key")
+    let nid = if sha512: tlsRsa.NID_sha512 else: tlsRsa.NID_sha256
+    var sigbuf = newSeq[byte](key.n.len) ## modulus width = RSA_size
+    var siglen: cuint = 0
+    let rc = tlsRsa.RSA_sign(nid.cint, unsafeAddr digest[0],
+      digest.len.cuint, unsafeAddr sigbuf[0], addr siglen, rsa)
+    tlsRsa.RSA_free(rsa)
+    if rc != 1 or siglen == 0:
+      raise newException(SshKeyError, "ssh key: RSA signing failed")
+    sigbuf.setLen(siglen.int)
+    result = sigbuf
+
+proc rsaSign*(key: RsaKeyPair, msg: openArray[byte], sha512 = false):
+    seq[byte] =
+  ## Sign `msg` RSASSA-PKCS1-v1_5 with SHA-256 (or SHA-512): the
+  ## rsa-sha2-256/512 signature body. Deterministic (v1.5 padding has
+  ## no randomness), so both backends produce identical bytes for the
+  ## same key and message. Each backend hashes exactly once.
+  if not hasRsaKey(key):
+    raise newException(SshKeyError, "ssh key: no RSA private key")
+  rsaSignDigest(key, msg, sha512)
+
+const OpenSshKeyMagic = "openssh-key-v1\x00"
+
+proc unarmorOpenSshKey(data: openArray[byte]): seq[byte] =
+  ## PEM-armored (`BEGIN OPENSSH PRIVATE KEY`) or raw openssh-key-v1
+  ## bytes -> binary payload. Non-OpenSSH armor is rejected.
+  let s = cast[string](data.toSeq())
+  if not s.startsWith("-----BEGIN "):
+    return data.toSeq()
+  if not s.startsWith("-----BEGIN OPENSSH PRIVATE KEY-----"):
+    raise newException(SshKeyError,
+      "ssh key: unsupported private key armor (expected OPENSSH PRIVATE KEY)")
+  var b64 = ""
+  for line in s.splitLines():
+    let t = line.strip()
+    if t.len == 0 or t.startsWith("-----"):
+      continue
+    b64.add(t)
+  try:
+    result = cast[seq[byte]](base64.decode(b64))
+  except ValueError as e:
+    raise newException(SshKeyError, "ssh key: bad base64 in private key: " & e.msg)
+  if result.len == 0:
+    raise newException(SshKeyError, "ssh key: empty private key")
+
+proc parseRsaPrivateBlobInner(data: openArray[byte]):
+    tuple[key: RsaKeyPair, comment: string] =
+  ## Parse an OpenSSH private key (openssh-key-v1, PEM-armored or raw)
+  ## holding one unencrypted `ssh-rsa` key. Encrypted keys (bcrypt KDF)
+  ## and other key types raise SshKeyError.
+  let raw = unarmorOpenSshKey(data)
+  var r = initReader(raw)
+  let magic = cast[string](r.readRaw(OpenSshKeyMagic.len))
+  if magic != OpenSshKeyMagic:
+    raise newException(SshKeyError, "ssh key: not an openssh-key-v1 private key")
+  let cipher = r.readStringStr()
+  if cipher != "none":
+    raise newException(SshKeyError,
+      "ssh key: encrypted OpenSSH private keys unsupported (cipher " & cipher & ")")
+  let kdf = r.readStringStr()
+  if kdf != "none":
+    raise newException(SshKeyError,
+      "ssh key: encrypted OpenSSH private keys unsupported (kdf " & kdf & ")")
+  discard r.readString() # kdfoptions (empty for cipher none)
+  let nkeys = r.readUint32()
+  if nkeys != 1:
+    raise newException(SshKeyError,
+      "ssh key: expected exactly 1 key in private key file, got " & $nkeys)
+  let pubRaw = r.readString()
+  discard parseRsaPubBlob(pubRaw) # validate public section shape
+  let privRaw = r.readString()
+  if not r.isExhausted():
+    raise newException(SshKeyError, "ssh key: trailing bytes in private key")
+  var pr = initReader(privRaw)
+  if pr.readUint32() != pr.readUint32():
+    raise newException(SshKeyError, "ssh key: private key checkints differ")
+  let ktype = pr.readStringStr()
+  if ktype != HostKeyRsa:
+    raise newException(SshKeyError,
+      "ssh key: unsupported private key type " & ktype)
+  let n = mpintToUnsigned(pr.readMpint())
+  let e = mpintToUnsigned(pr.readMpint())
+  let d = mpintToUnsigned(pr.readMpint())
+  discard mpintToUnsigned(pr.readMpint()) # iqmp = q^-1 mod p (unused)
+  let p = mpintToUnsigned(pr.readMpint())
+  let q = mpintToUnsigned(pr.readMpint())
+  result.key = rsaKeyPair(n, e, d, p, q)
+  result.comment = pr.readStringStr()
+  # Padding: 1, 2, 3, ... up to the block size; validate what remains.
+  var expect = 1'u8
+  while not pr.isExhausted():
+    if pr.readByte() != expect:
+      raise newException(SshKeyError, "ssh key: bad private key padding")
+    inc expect
+
+proc parseRsaPrivateBlob*(data: openArray[byte]):
+    tuple[key: RsaKeyPair, comment: string] =
+  ## Public wrapper: malformed input surfaces as SshKeyError (never
+  ## raw codec errors) so loaders can fail closed on untrusted files.
+  try:
+    result = parseRsaPrivateBlobInner(data)
+  except SshCodecError as e:
+    raise newException(SshKeyError, "ssh key: malformed private key: " & e.msg)
+
+proc loadRsaPrivateKey*(path: string): RsaKeyPair =
+  ## Load an unencrypted OpenSSH `ssh-rsa` private key from `path`
+  ## (the format `ssh-keygen -t rsa` writes by default).
+  var data: string
+  try:
+    data = readFile(path)
+  except IOError as e:
+    raise newException(SshKeyError, "ssh key: cannot read " & path & ": " & e.msg)
+  result = parseRsaPrivateBlob(cast[seq[byte]](data)).key
 
 # ── authorized_keys / known_hosts text lines ─────────────────────────────────
 

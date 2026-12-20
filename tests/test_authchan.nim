@@ -87,6 +87,29 @@ test "auth publickey loopback":
   check sa.done
   check sa.user == "testuser"
 
+test "auth RSA publickey loopback (sha2 fallback to 512)":
+  let hk = generateEdKey()
+  let rsaUser = generateRsaKeyPair(2048)
+  var cli = initClient(autoTrust = true)
+  var srv = initServer(hk)
+  cli.startHandshake()
+  srv.startHandshake()
+  pumpHs(cli, srv)
+
+  var ca = initAuthClient("rsauser", cli.sessionId, rsaKey = rsaUser)
+  var sa = initAuthServer(srv.sessionId,
+    checkKey = proc(u, alg: string, blob: seq[byte]): bool {.closure.} =
+      # Reject rsa-sha2-256 so the client must fall back to -512.
+      alg != RsaSigSha256 and blob == rsaPubBlob(rsaUser))
+  var cm = initMux(false)
+  var sm = initMux(true)
+  ca.authStart()
+  pumpUpper(cli, srv, ca, sa, cm, sm)
+  check ca.done
+  check sa.done
+  check sa.user == "rsauser"
+  check ca.triedRsa512Signed
+
 test "auth password loopback":
   let hk = generateEdKey()
   var cli = initClient(autoTrust = true)

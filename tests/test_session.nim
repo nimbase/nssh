@@ -74,7 +74,7 @@ test "strict-kex and ext-info negotiate in loopback":
   check srv.peerExtInfoC
   check not cli.peerExtInfoC
   # The server advertised server-sig-algs right after its NEWKEYS.
-  check cli.serverSigAlgs == @[HostKeyEd25519]
+  check cli.serverSigAlgs == @[HostKeyEd25519, RsaSigSha256, RsaSigSha512]
   check srv.serverSigAlgs.len == 0 # servers never receive EXT_INFO here
   # Strict reset actually happened: post-handshake counters restarted.
   check cli.sendSeq == 0

@@ -918,9 +918,12 @@ proc runSshForwardOnOurServer(): bool =
       if localDone or dialing:
         return
       dialing = true
+      gotLocal.setLen(0) # fresh attempt: drop any partial reply
       srv.loop.connect("127.0.0.1", listenPort,
         onConnect = proc(conn: Connection) =
-          dialing = false
+          # Keep dialing=true until close/error/reply: clearing it here
+          # lets the pump loop open a second originator whose reply
+          # would append to this one's buffer.
           discard conn.send("hello-fwd\n"),
         onData = proc(conn: Connection, data: openArray[byte]) =
           let off = gotLocal.len
@@ -1260,9 +1263,10 @@ proc runOurRemoteForwardOnSshd(): bool =
         if gotIt or dialing:
           return
         dialing = true
+        back.setLen(0) # fresh attempt: drop any partial reply
         cli.loop.connect("127.0.0.1", boundPort,
           onConnect = proc(conn: Connection) =
-            dialing = false
+            # Keep dialing=true until close/error/reply (see E).
             discard conn.send(want),
           onData = proc(conn: Connection, data: openArray[byte]) =
             let off = back.len
@@ -1457,3 +1461,288 @@ test "H: our client verifies an RSA host key on system sshd":
   if not (haveTool("sshd") and haveTool("ssh-keygen")):
     skip()
   check runOurClientOnRsaSshd()
+
+# ── I: system ssh verifies OUR rsa-sha2 host-key signatures ─────────────────
+
+proc runSshOnRsaOurServer(alg: string): bool =
+  ## System `ssh` with HostKeyAlgorithms forced to one rsa-sha2 variant
+  ## + strict known_hosts pin against our RSA-only server. The server
+  ## key comes from a real ssh-keygen file through loadRsaPrivateKey.
+  let tag = sanitize(alg) & "-" & $getCurrentProcessId()
+  let tmp = getTempDir() / ("nssh-interop-i-" & tag)
+  createDir(tmp)
+  defer: removeDir(tmp)
+  let keyPath = tmp / "id_ed"
+  doAssert execShellCmd("ssh-keygen -q -t ed25519 -N '' -f " & keyPath) == 0
+  doAssert execShellCmd("ssh-keygen -q -t rsa -b 2048 -N '' -f " &
+    tmp / "host_rsa") == 0
+  let rsaKey = loadRsaPrivateKey(tmp / "host_rsa")
+  let (pubAlg, pubBlob, _) = parseAuthorizedKeysBlob(readFile(tmp / "host_rsa.pub"))
+  doAssert pubAlg == HostKeyRsa
+
+  let port = freePort()
+  writeFile(tmp / "known_hosts",
+    encodeKnownHostsLine("localhost", port, HostKeyRsa, pubBlob) & "\n")
+  var apps = initTable[pointer, SrvApp]()
+  var sawExec = ""
+  var srv: SshServer
+  srv = newSshServer(rsaKey, "127.0.0.1", port,
+    onReady = proc(c: ServerConn) =
+      apps[cast[pointer](c)] = SrvApp(
+        auth: initAuthServer(c.session.sessionId,
+          checkKey = proc(u, a: string, blob: seq[byte]): bool {.closure.} = true),
+        mux: initMux(true))
+    ,
+    onPacket = proc(c: ServerConn, m: byte, p: seq[byte], q: uint32) =
+      let app = apps.getOrDefault(cast[pointer](c))
+      if app != nil:
+        routeSrvApp(srv, c, app, m, p, q)
+        if app.hasExec:
+          sawExec = app.execCmd
+    ,
+    onClose = proc(c: ServerConn) =
+      apps.del(cast[pointer](c))
+    ,
+  )
+
+  let sshArgs = @["-p", $port, "-i", keyPath,
+             "-o", "BatchMode=yes",
+             "-o", "StrictHostKeyChecking=yes",
+             "-o", "UserKnownHostsFile=" & tmp / "known_hosts",
+             "-o", "GlobalKnownHostsFile=/dev/null",
+             "-o", "HostKeyAlgorithms=" & alg,
+             "-o", "ConnectTimeout=10",
+             "-o", "LogLevel=ERROR",
+             "interop@localhost", "echo hello-rsa"]
+  var sshOut = ""
+  var sshErr = ""
+  var sshCode = -1
+  try:
+    let sshProc = startProcess("ssh", args = sshArgs, options = {poUsePath})
+    for _ in 0 ..< 1200:
+      srv.poll(25)
+      sshCode = sshProc.peekExitCode()
+      if sshCode != -1:
+        break
+    if sshCode == -1:
+      sshProc.kill()
+      srv.poll(50)
+    sshOut = sshProc.outputStream().readAll()
+    try:
+      sshErr = sshProc.errorStream().readAll()
+    except ValueError:
+      discard
+    sshCode = sshProc.peekExitCode()
+    sshProc.close()
+    result = sawExec == "echo hello-rsa" and sshCode == 0 and sshOut == "ok\n"
+    if not result:
+      echo "INTEROP DIAG I alg=", alg, " code=", sshCode,
+        " out=", repr(sshOut), " err=", repr(sshErr), " exec=", repr(sawExec)
+  finally:
+    srv.close()
+
+test "I: openssh client verifies our RSA host key (both sha2 variants)":
+  if not (haveTool("ssh") and haveTool("ssh-keygen")):
+    skip()
+  check runSshOnRsaOurServer("rsa-sha2-256")
+  check runSshOnRsaOurServer("rsa-sha2-512")
+
+# ── J: RSA user authentication against / from real OpenSSH ──────────────────
+
+proc runOurRsaClientOnSshd(): bool =
+  ## Our client authenticates to system sshd with an RSA user key
+  ## (loaded from a real ssh-keygen file) and runs an exec.
+  let tag = "j1-" & $getCurrentProcessId()
+  let tmp = getTempDir() / ("nssh-interop-" & tag)
+  createDir(tmp)
+  setFilePermissions(tmp, {fpUserExec, fpUserWrite, fpUserRead})
+  defer: removeDir(tmp)
+  doAssert execShellCmd("ssh-keygen -q -t ed25519 -N '' -f " &
+    tmp / "host_ed") == 0
+  doAssert execShellCmd("ssh-keygen -q -t rsa -b 2048 -N '' -f " &
+    tmp / "id_rsa") == 0
+  let rsaUser = loadRsaPrivateKey(tmp / "id_rsa")
+  writeFile(tmp / "authorized_keys",
+    encodeAuthorizedKeysLineRsa(rsaUser.e, rsaUser.n) & "\n")
+  setFilePermissions(tmp / "authorized_keys", {fpUserWrite, fpUserRead})
+  let cfgPath = tmp / "sshd_config"
+  let port = freePort()
+  writeFile(cfgPath,
+    "Port " & $port & "\n" &
+    "ListenAddress 127.0.0.1\n" &
+    "HostKey " & tmp / "host_ed" & "\n" &
+    "PidFile " & tmp / "sshd.pid" & "\n" &
+    "AuthorizedKeysFile " & tmp / "authorized_keys" & "\n" &
+    "PasswordAuthentication no\n" &
+    "PubkeyAuthentication yes\n" &
+    "ChallengeResponseAuthentication no\n" &
+    "StrictModes no\n" &
+    "UsePAM no\n" &
+    "HostKeyAlgorithms ssh-ed25519\n" &
+    "PubkeyAcceptedAlgorithms rsa-sha2-256,rsa-sha2-512\n")
+  let sshdBin = findExe("sshd")
+  doAssert sshdBin != ""
+  let sshdProc = startProcess(sshdBin,
+    args = @["-f", cfgPath, "-E", tmp / "sshd.log"], options = {poUsePath})
+  defer:
+    sshdProc.kill()
+    sshdProc.close()
+  var up = false
+  for _ in 0 ..< 100:
+    var probe = newSocket()
+    try:
+      probe.connect("127.0.0.1", Port(port))
+      up = true
+      probe.close()
+      break
+    except OSError:
+      sleep(50)
+  if not up:
+    echo "INTEROP DIAG J1: sshd never listened"
+    return false
+
+  let user = getEnv("USER", "nobody")
+  var authed = false
+  var gotData = ""
+  var gotStatus = -1
+  var gotClosed = false
+  var authDone = false
+  var execSent = false
+  var ca = initAuthClient("", default(array[32, byte]), rsaKey = rsaUser)
+  var cm = initMux(false)
+  var cli: SshClient
+  cli = dial("127.0.0.1", port, autoTrust = true,
+    onReady = proc(c: SshClient) =
+      ca = initAuthClient(user, c.session.sessionId, rsaKey = rsaUser)
+      ca.authStart()
+      for p in ca.takeOutbox():
+        c.sendRaw(p)
+    ,
+    onPacket = proc(c: SshClient, m: byte, p: seq[byte], q: uint32) =
+      if m < 80 and not authDone:
+        let ev = ca.authFeed(p, q)
+        for q in ca.takeOutbox():
+          c.sendRaw(q)
+        if ev.kind == acSuccess:
+          authDone = true
+          authed = true
+          discard cm.openSessionChannel()
+          for q in cm.takeOutbox():
+            c.sendRaw(q)
+      elif m >= 90:
+        for ev in cm.feed(p, q):
+          case ev.kind
+          of cevOpened:
+            if not execSent:
+              execSent = true
+              cm.requestExec(ev.localId, "echo from-rsa-user")
+              for q in cm.takeOutbox():
+                c.sendRaw(q)
+          of cevData:
+            for b in ev.data:
+              gotData.add(char(b))
+          of cevExitStatus:
+            gotStatus = int(ev.status)
+          of cevClose:
+            gotClosed = true
+          else:
+            discard
+        for q in cm.takeOutbox():
+          c.sendRaw(q)
+    ,
+    onError = proc(c: SshClient, msg: string) =
+      echo "client err: ", msg
+    ,
+  )
+  try:
+    for _ in 0 ..< 800:
+      if gotClosed and gotStatus == 0:
+        break
+      cli.poll(25)
+  finally:
+    cli.close()
+  result = authed and gotData == "from-rsa-user\n" and gotStatus == 0 and
+    gotClosed
+  if not result:
+    echo "INTEROP DIAG J1: authed=", authed, " data=", repr(gotData),
+      " status=", gotStatus, " closed=", gotClosed
+
+proc runSshRsaUserOnOurServer(alg: string): bool =
+  ## System `ssh -i rsa_key` (sig alg forced) against our server:
+  ## AuthServer must verify the RSA publickey signature.
+  let tag = sanitize(alg) & "-" & $getCurrentProcessId()
+  let tmp = getTempDir() / ("nssh-interop-j2-" & tag)
+  createDir(tmp)
+  defer: removeDir(tmp)
+  doAssert execShellCmd("ssh-keygen -q -t rsa -b 2048 -N '' -f " &
+    tmp / "id_rsa") == 0
+  let rsaUser = loadRsaPrivateKey(tmp / "id_rsa")
+  let wantBlob = rsaPubBlob(rsaUser)
+
+  let port = freePort()
+  let hk = generateEdKey()
+  var apps = initTable[pointer, SrvApp]()
+  var sawExec = ""
+  var srv: SshServer
+  srv = newSshServer(hk, "127.0.0.1", port,
+    onReady = proc(c: ServerConn) =
+      apps[cast[pointer](c)] = SrvApp(
+        auth: initAuthServer(c.session.sessionId,
+          checkKey = proc(u, a: string, blob: seq[byte]): bool {.closure.} =
+            blob == wantBlob),
+        mux: initMux(true))
+    ,
+    onPacket = proc(c: ServerConn, m: byte, p: seq[byte], q: uint32) =
+      let app = apps.getOrDefault(cast[pointer](c))
+      if app != nil:
+        routeSrvApp(srv, c, app, m, p, q)
+        if app.hasExec:
+          sawExec = app.execCmd
+    ,
+    onClose = proc(c: ServerConn) =
+      apps.del(cast[pointer](c))
+    ,
+  )
+
+  let sshArgs = @["-p", $port, "-i", tmp / "id_rsa",
+             "-o", "BatchMode=yes",
+             "-o", "StrictHostKeyChecking=no",
+             "-o", "UserKnownHostsFile=/dev/null",
+             "-o", "PubkeyAcceptedAlgorithms=" & alg,
+             "-o", "IdentitiesOnly=yes",
+             "-o", "ConnectTimeout=10",
+             "-o", "LogLevel=ERROR",
+             "interop@localhost", "echo hello-j"]
+  var sshOut = ""
+  var sshErr = ""
+  var sshCode = -1
+  try:
+    let sshProc = startProcess("ssh", args = sshArgs, options = {poUsePath})
+    for _ in 0 ..< 1200:
+      srv.poll(25)
+      sshCode = sshProc.peekExitCode()
+      if sshCode != -1:
+        break
+    if sshCode == -1:
+      sshProc.kill()
+      srv.poll(50)
+    sshOut = sshProc.outputStream().readAll()
+    try:
+      sshErr = sshProc.errorStream().readAll()
+    except ValueError:
+      discard
+    sshCode = sshProc.peekExitCode()
+    sshProc.close()
+    result = sawExec == "echo hello-j" and sshCode == 0 and sshOut == "ok\n"
+    if not result:
+      echo "INTEROP DIAG J2 alg=", alg, " code=", sshCode,
+        " out=", repr(sshOut), " err=", repr(sshErr), " exec=", repr(sawExec)
+  finally:
+    srv.close()
+
+test "J: RSA userauth both directions vs OpenSSH":
+  if not (haveTool("ssh") and haveTool("ssh-keygen") and haveTool("sshd")):
+    skip()
+  check runOurRsaClientOnSshd()
+  check runSshRsaUserOnOurServer("rsa-sha2-256")
+  check runSshRsaUserOnOurServer("rsa-sha2-512")
