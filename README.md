@@ -63,7 +63,7 @@ Unknown message types get proper `UNIMPLEMENTED` replies.
   `fsync`, `lsetstat`, `limits`, `expand-path`, `copy-data`,
   `home-directory`, `users-groups-by-id`); sync, ThreadPool-async and
   `IoStream` streaming transfers
-- Compression: `none`
+- Compression: `none`; opt-in `zlib` and delayed `zlib@openssh.com` in `-d:nsshCompression` builds (per-connection `compression = true`, via pkg/archive streaming DEFLATE)
 
 Deliberately missing: legacy ciphers and MACs, ECDSA host keys,
 `keyboard-interactive` auth, remote/agent forwarding. Modern-only is a
@@ -493,6 +493,9 @@ gracefully when OpenSSH is missing. `examples/sftp_loopback.nim` and
 - [x] Auth methods none, publickey (ed25519 and rsa-sha2-256/512), and password, client and server
 - [x] Terrapin mitigation: strict-kex indicators (`kex-strict-c/s-v00@openssh.com`) with sequence-number reset to zero at NEWKEYS
 - [x] Extension negotiation: `ext-info-c` indicator, EXT_INFO (type 7) parse and emit, `server-sig-algs` advertisement
+- [x] Opt-in compression: `zlib` (immediate) and `zlib@openssh.com`
+  (delayed until after auth) behind `-d:nsshCompression`, via
+  pkg/archive chunked DEFLATE; off by default, capped decompression
 - [x] Known-hosts verification with strict and trust-on-first-use modes
 - [x] Transparent RFC 4253 rekeying with automatic triggers (1 GB / 1M packets / 3600 s)
 - [x] Opt-in keepalive IGNORE timer plus idle timeout
@@ -545,7 +548,6 @@ gracefully when OpenSSH is missing. `examples/sftp_loopback.nim` and
 - [x] RSA user authentication: client signs rsa-sha2-256/512 (with
   fallback), server verifies; EXT_INFO advertises all three sig-algs
 - [ ] More host keys: ECDSA
-- [ ] Opt-in compression through nim-zlib (including delayed zlib@openssh.com)
 - [ ] keyboard-interactive authentication
 - [ ] OpenSSH certificates
 - [ ] Agent forwarding

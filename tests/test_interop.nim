@@ -1746,3 +1746,204 @@ test "J: RSA userauth both directions vs OpenSSH":
   check runOurRsaClientOnSshd()
   check runSshRsaUserOnOurServer("rsa-sha2-256")
   check runSshRsaUserOnOurServer("rsa-sha2-512")
+
+# ── K: delayed zlib compression vs real OpenSSH, both directions ────────────
+
+proc runSshCompressedOnOurServer(): bool =
+  ## System `ssh -o Compression=yes` against our server built with
+  ## compression opted in: delayed zlib activates after auth.
+  let tag = "k1-" & $getCurrentProcessId()
+  let tmp = getTempDir() / ("nssh-interop-" & tag)
+  createDir(tmp)
+  defer: removeDir(tmp)
+  let keyPath = tmp / "id_ed"
+  doAssert execShellCmd("ssh-keygen -q -t ed25519 -N '' -f " & keyPath) == 0
+
+  let port = freePort()
+  let hk = generateEdKey()
+  var apps = initTable[pointer, SrvApp]()
+  var sawExec = ""
+  var sawComp = ""
+  var srv: SshServer
+  srv = newSshServer(hk, "127.0.0.1", port, compression = true,
+    onReady = proc(c: ServerConn) =
+      apps[cast[pointer](c)] = SrvApp(
+        auth: initAuthServer(c.session.sessionId,
+          checkKey = proc(u, alg: string, blob: seq[byte]): bool {.closure.} = true),
+        mux: initMux(true))
+    ,
+    onPacket = proc(c: ServerConn, m: byte, p: seq[byte], q: uint32) =
+      let app = apps.getOrDefault(cast[pointer](c))
+      if app != nil:
+        routeSrvApp(srv, c, app, m, p, q)
+        if app.hasExec:
+          sawExec = app.execCmd
+          sawComp = c.session.compC2s
+    ,
+    onClose = proc(c: ServerConn) =
+      apps.del(cast[pointer](c))
+    ,
+  )
+
+  let sshArgs = @["-p", $port, "-i", keyPath,
+             "-o", "BatchMode=yes",
+             "-o", "StrictHostKeyChecking=no",
+             "-o", "UserKnownHostsFile=/dev/null",
+             "-o", "Compression=yes",
+             "-o", "ConnectTimeout=10",
+             "-o", "LogLevel=ERROR",
+             "interop@localhost", "echo hello-k"]
+  var sshOut = ""
+  var sshErr = ""
+  var sshCode = -1
+  try:
+    let sshProc = startProcess("ssh", args = sshArgs, options = {poUsePath})
+    for _ in 0 ..< 1200:
+      srv.poll(25)
+      sshCode = sshProc.peekExitCode()
+      if sshCode != -1:
+        break
+    if sshCode == -1:
+      sshProc.kill()
+      srv.poll(50)
+    sshOut = sshProc.outputStream().readAll()
+    try:
+      sshErr = sshProc.errorStream().readAll()
+    except ValueError:
+      discard
+    sshCode = sshProc.peekExitCode()
+    sshProc.close()
+    result = sawExec == "echo hello-k" and sshCode == 0 and sshOut == "ok\n" and
+      sawComp == CompZlibDelayed
+    if not result:
+      echo "INTEROP DIAG K1: code=", sshCode, " out=", repr(sshOut),
+        " err=", repr(sshErr), " exec=", repr(sawExec), " comp=", sawComp
+  finally:
+    srv.close()
+
+proc runOurCompressedClientOnSshd(): bool =
+  ## Our client with compression opted in runs exec on system sshd
+  ## (delayed zlib negotiated; channel data rides compressed).
+  let tag = "k2-" & $getCurrentProcessId()
+  let tmp = getTempDir() / ("nssh-interop-" & tag)
+  createDir(tmp)
+  setFilePermissions(tmp, {fpUserExec, fpUserWrite, fpUserRead})
+  defer: removeDir(tmp)
+  doAssert execShellCmd("ssh-keygen -q -t ed25519 -N '' -f " &
+    tmp / "host_ed") == 0
+  let userKey = generateEdKey()
+  writeFile(tmp / "authorized_keys", encodeAuthorizedKeysLine(userKey.pubkey) & "\n")
+  setFilePermissions(tmp / "authorized_keys", {fpUserWrite, fpUserRead})
+  let cfgPath = tmp / "sshd_config"
+  let port = freePort()
+  writeFile(cfgPath,
+    "Port " & $port & "\n" &
+    "ListenAddress 127.0.0.1\n" &
+    "HostKey " & tmp / "host_ed" & "\n" &
+    "PidFile " & tmp / "sshd.pid" & "\n" &
+    "AuthorizedKeysFile " & tmp / "authorized_keys" & "\n" &
+    "PasswordAuthentication no\n" &
+    "PubkeyAuthentication yes\n" &
+    "ChallengeResponseAuthentication no\n" &
+    "StrictModes no\n" &
+    "UsePAM no\n" &
+    "HostKeyAlgorithms ssh-ed25519\n" &
+    "PubkeyAcceptedAlgorithms ssh-ed25519\n")
+  let sshdBin = findExe("sshd")
+  doAssert sshdBin != ""
+  let sshdProc = startProcess(sshdBin,
+    args = @["-f", cfgPath, "-E", tmp / "sshd.log"], options = {poUsePath})
+  defer:
+    sshdProc.kill()
+    sshdProc.close()
+  var up = false
+  for _ in 0 ..< 100:
+    var probe = newSocket()
+    try:
+      probe.connect("127.0.0.1", Port(port))
+      up = true
+      probe.close()
+      break
+    except OSError:
+      sleep(50)
+  if not up:
+    echo "INTEROP DIAG K2: sshd never listened"
+    return false
+
+  let user = getEnv("USER", "nobody")
+  var authed = false
+  var gotData = ""
+  var gotStatus = -1
+  var gotClosed = false
+  var authDone = false
+  var execSent = false
+  var ca = initAuthClient("", default(array[32, byte]), userKey)
+  var cm = initMux(false)
+  var cli: SshClient
+  cli = dial("127.0.0.1", port, autoTrust = true, compression = true,
+    onReady = proc(c: SshClient) =
+      ca = initAuthClient(user, c.session.sessionId, userKey)
+      ca.authStart()
+      for p in ca.takeOutbox():
+        c.sendRaw(p)
+    ,
+    onPacket = proc(c: SshClient, m: byte, p: seq[byte], q: uint32) =
+      if m < 80 and not authDone:
+        let ev = ca.authFeed(p, q)
+        for q in ca.takeOutbox():
+          c.sendRaw(q)
+        if ev.kind == acSuccess:
+          authDone = true
+          authed = true
+          discard cm.openSessionChannel()
+          for q in cm.takeOutbox():
+            c.sendRaw(q)
+      elif m >= 90:
+        for ev in cm.feed(p, q):
+          case ev.kind
+          of cevOpened:
+            if not execSent:
+              execSent = true
+              cm.requestExec(ev.localId, "echo from-k2")
+              for q in cm.takeOutbox():
+                c.sendRaw(q)
+          of cevData:
+            for b in ev.data:
+              gotData.add(char(b))
+          of cevExitStatus:
+            gotStatus = int(ev.status)
+          of cevClose:
+            gotClosed = true
+          else:
+            discard
+        for q in cm.takeOutbox():
+          c.sendRaw(q)
+    ,
+    onError = proc(c: SshClient, msg: string) =
+      echo "client err: ", msg
+    ,
+  )
+  try:
+    for _ in 0 ..< 800:
+      if gotClosed and gotStatus == 0:
+        break
+      cli.poll(25)
+  finally:
+    cli.close()
+  result = authed and gotData == "from-k2\n" and gotStatus == 0 and gotClosed and
+    cli.session.compC2s == CompZlibDelayed
+  if not result:
+    echo "INTEROP DIAG K2: authed=", authed, " data=", repr(gotData),
+      " status=", gotStatus, " closed=", gotClosed,
+      " comp=", cli.session.compC2s
+
+test "K: delayed compression vs OpenSSH (both directions)":
+  if not (haveTool("ssh") and haveTool("ssh-keygen") and haveTool("sshd")):
+    skip()
+  when defined(nsshCompression):
+    check runSshCompressedOnOurServer()
+    check runOurCompressedClientOnSshd()
+  else:
+    # Built without compression: opting in must fail loudly, not vanish.
+    expect ValueError:
+      discard dial("127.0.0.1", 1, compression = true)

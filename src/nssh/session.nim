@@ -17,6 +17,13 @@ import ./kex
 import ./ciphers
 import ./hostkeys
 
+when defined(nsshCompression):
+  # Opt-in zlib packet compression (RFC 4253 §6.2) via pkg/archive's
+  # streaming DEFLATE. Entirely absent from default builds.
+  import archive/flate as archFlate
+  import archive/io as archIo
+  import archive/zlibf as archZlib
+
 const
   MsgDisconnect* = 1'u8
   MsgIgnore* = 2'u8
@@ -46,6 +53,13 @@ const
   DisconnectAuthCancelledByUser* = 13'u32
   DisconnectNoMoreAuthMethodsAvailable* = 14'u32
   DisconnectIllegalUserName* = 15'u32
+
+  # RFC 4253 §6.2 compression algorithms.
+  CompNone* = "none"
+  CompZlib* = "zlib"
+  CompZlibDelayed* = "zlib@openssh.com" ## delayed: after auth (OpenSSH)
+
+  MaxDecompressedPayload* = 1_048_576 ## per-packet inflate cap (zip-bomb guard)
 
 type
   SshSessionError* = object of ValueError
@@ -129,6 +143,17 @@ type
     cipherS2c*: CipherKind  ## selection; may differ when the peer offers
     macC2s*: MacKind        ## direction-specific lists
     macS2c*: MacKind
+    compOffer*: seq[string] ## compression offers (default @["none"])
+    compC2s*: string        ## negotiated compression ("" until KEX)
+    compS2c*: string
+    compSendActive*: bool   ## compress outgoing payloads now
+    compRecvActive*: bool   ## decompress incoming payloads now
+    when defined(nsshCompression):
+      compStream*: archFlate.DeflateStream
+      compOut*: archIo.Output
+      compStarted*: bool    ## zlib header emitted on the send stream
+      decompStream*: archFlate.InflateStream
+      decompStarted*: bool  ## zlib header consumed on the recv stream
     K*: seq[byte]            ## shared secret, unsigned BE
     H*: array[32, byte]
     sessionId*: array[32, byte]
@@ -204,6 +229,18 @@ proc initRekeyAccounting(s: var SshSession) =
 proc isRekeying*(s: SshSession): bool {.inline.} =
   s.stage == stOpen and s.rekey != rsIdle
 
+proc setCompression*(s: var SshSession, on: bool) =
+  ## Opt in to zlib compression offers (delayed first, then immediate).
+  ## Raises ValueError when built without `-d:nsshCompression` so a
+  ## requested feature never silently vanishes.
+  if not on:
+    return
+  when defined(nsshCompression):
+    s.compOffer = @[CompZlibDelayed, CompZlib, CompNone]
+  else:
+    raise newException(ValueError,
+      "ssh: compression requested but built without -d:nsshCompression")
+
 proc initClient*(autoTrust = false): SshSession =
   result.role = rClient
   result.stage = stVersion
@@ -216,6 +253,7 @@ proc initClient*(autoTrust = false): SshSession =
                          ckAes128Gcm, ckAes256Gcm]
   result.macOffer = @[mkHmacSha256, mkHmacSha512,
                       mkHmacSha256Etm, mkHmacSha512Etm]
+  result.compOffer = @[CompNone]
   result.ephLocal = x25519GenKey()
   result.dhPriv = dhPrivate()
   result.autoTrust = autoTrust
@@ -243,6 +281,7 @@ proc initServerBase(): SshSession =
                          ckAes128Gcm, ckAes256Gcm]
   result.macOffer = @[mkHmacSha256, mkHmacSha512,
                       mkHmacSha256Etm, mkHmacSha512Etm]
+  result.compOffer = @[CompNone]
   result.ephLocal = x25519GenKey()
   result.dhPriv = dhPrivate()
   result.verifyMode = vmAutoTrust
@@ -318,8 +357,8 @@ proc localLists(s: SshSession): array[10, seq[string]] =
   result[3] = s.cipherOffer.mapIt($it)
   result[4] = s.macOffer.mapIt($it)
   result[5] = s.macOffer.mapIt($it)
-  result[6] = @["none"]
-  result[7] = @["none"]
+  result[6] = if s.compOffer.len > 0: s.compOffer else: @[CompNone]
+  result[7] = if s.compOffer.len > 0: s.compOffer else: @[CompNone]
   result[8] = @[]
   result[9] = @[]
 
@@ -359,7 +398,7 @@ proc buildLocalKexPayload(s: SshSession): seq[byte] =
     loc[5], loc[6], loc[7], loc[8], loc[9])
 
 proc selectAlgorithms(cLists, svLists: array[10, seq[string]]): tuple[
-    kex, hostkey, cipherC2s, cipherS2c, macC2s, macS2c: string] =
+    kex, hostkey, cipherC2s, cipherS2c, macC2s, macS2c, compC2s, compS2c: string] =
   ## RFC 4253 §7.1: each direction is negotiated independently as the
   ## first algorithm on the client's list that is also on the server's
   ## list. Directions MAY differ when peers offer direction-specific lists.
@@ -374,6 +413,12 @@ proc selectAlgorithms(cLists, svLists: array[10, seq[string]]): tuple[
   result.cipherS2c = pickFirst(cLists[3], svLists[3])
   result.macC2s = pickFirst(cLists[4], svLists[4])
   result.macS2c = pickFirst(cLists[5], svLists[5])
+  result.compC2s = pickFirst(cLists[6], svLists[6])
+  result.compS2c = pickFirst(cLists[7], svLists[7])
+  for c in [result.compC2s, result.compS2c]:
+    if c != CompNone and c != CompZlib and c != CompZlibDelayed:
+      raise newException(SshSessionError,
+        "ssh session: unsupported compression " & c)
 
 proc isAllowedDuringRekey(msgType: byte): bool {.inline.} =
   ## RFC 4253 §7.1: after KEXINIT until NEWKEYS, MUST NOT send other than
@@ -391,7 +436,78 @@ proc isAllowedDuringRekey(msgType: byte): bool {.inline.} =
     return true
   return false
 
-proc sendPayloadInner(s: var SshSession, payload: openArray[byte]) =
+proc compAlgSend(s: SshSession): string {.inline.} =
+  if s.role == rClient: s.compC2s else: s.compS2c
+
+proc compAlgRecv(s: SshSession): string {.inline.} =
+  if s.role == rClient: s.compS2c else: s.compC2s
+
+when defined(nsshCompression):
+  proc compressPayload(s: var SshSession, payload: openArray[byte]):
+      seq[byte] =
+    ## One sync-flushed chunk of the persistent zlib stream. The
+    ## 2-byte zlib header rides the first chunk (RFC 1950); no Adler
+    ## trailer is ever written (the stream never finishes).
+    if s.compOut == nil:
+      s.compOut = archIo.newOutput(4096)
+      s.compStream.openDeflateStream(s.compOut)
+    archIo.reset(s.compOut)
+    if not s.compStarted:
+      result.add(@[0x78'u8, 0x9Cu8]) # zlib header, default level
+      s.compStarted = true
+    s.compStream.writeDeflate(payload)
+    s.compStream.flushDeflate()
+    result.add(cast[seq[byte]](archIo.take(s.compOut)))
+
+  proc decompressPayload(s: var SshSession, payload: openArray[byte]):
+      seq[byte] =
+    ## Inverse of compressPayload: validate+skip the zlib header on
+    ## the first chunk, then inflate chunk-wise against the retained
+    ## window. Output is capped (zip-bomb guard).
+    var data: seq[byte]
+    if not s.decompStarted:
+      if payload.len < 2:
+        raise newException(SshSessionError,
+          "ssh session: compressed packet missing zlib header")
+      if not archZlib.isValidZlibHeader(payload[0], payload[1]):
+        raise newException(SshSessionError,
+          "ssh session: bad zlib header in compressed packet")
+      s.decompStarted = true
+      data = payload.toOpenArray(2, payload.len - 1).toSeq()
+    else:
+      data = payload.toSeq()
+    try:
+      result = s.decompStream.inflateChunk(data)
+    except CatchableError as e:
+      raise newException(SshSessionError,
+        "ssh session: decompression failed: " & e.msg)
+    if result.len > MaxDecompressedPayload:
+      raise newException(SshSessionError,
+        "ssh session: decompressed packet too large")
+
+proc noteAuthSuccessSent(s: var SshSession) =
+  ## Server side of delayed compression: once USERAUTH_SUCCESS goes
+  ## out (uncompressed), both directions switch to compressed.
+  when defined(nsshCompression):
+    if s.role == rServer and s.compAlgSend() == CompZlibDelayed:
+      s.compSendActive = true
+      s.compRecvActive = true
+
+proc noteAuthSuccessReceived(s: var SshSession) =
+  ## Client side of delayed compression (see noteAuthSuccessSent).
+  when defined(nsshCompression):
+    if s.role == rClient and s.compAlgRecv() == CompZlibDelayed:
+      s.compSendActive = true
+      s.compRecvActive = true
+
+template sendPayloadView(): untyped =
+  ## Compressed bytes when compression transformed the payload,
+  ## otherwise the caller's original view (no copy on the plain path).
+  ## A template because procs cannot return openArray.
+  (if payloadOwned.len > 0: payloadOwned.toOpenArray(0, payloadOwned.high)
+   else: origPayload)
+
+proc sendPayloadInner(s: var SshSession, origPayload: openArray[byte]) =
   ## BPP-encode (+ encrypt/MAC when active), queue wire bytes, bump seqno.
   ## Sequence numbers continue across rekey (RFC 4253 §6.4) unless strict
   ## kex is in effect, which resets them to 0 at NEWKEYS (Terrapin
@@ -399,6 +515,12 @@ proc sendPayloadInner(s: var SshSession, payload: openArray[byte]) =
   ## of wrapping as a last-resort guard (policy triggers long before).
   if s.sendSeq == high(uint32):
     raise newException(SshSessionError, "ssh session: sequence rollover, rekey first")
+  # Compression transforms the payload BEFORE framing/encryption
+  # (RFC 4253 §6.2). Inactive compression keeps the zero-copy path.
+  var payloadOwned: seq[byte]
+  when defined(nsshCompression):
+    if s.compSendActive:
+      payloadOwned = s.compressPayload(origPayload)
   # When keys are active, the cipher kind lives in the directional state
   # so the two directions can differ per RFC 4253 §7.1 (and transiently
   # across NEWKEYS during rekey).
@@ -406,14 +528,14 @@ proc sendPayloadInner(s: var SshSession, payload: openArray[byte]) =
     if s.sendActive: s.keys.toPeer.cipher.kind else: ckNone
   let spec = specFor(if s.sendActive: activeCipher else: ckNone)
   if not s.sendActive:
-    let wire = encodePacket(payload, 8)
+    let wire = encodePacket(sendPayloadView, 8)
     s.bytesSent += uint64(wire.len)
     s.outbox.add(wire)
   elif activeCipher == ckAes128Ctr or activeCipher == ckAes256Ctr:
     if isEtm(s.keys.toPeer.mac):
       # Single buffer: encode, encrypt the body in place, MAC the
       # ciphertext, append the tag. (ETM MAC covers ciphertext.)
-      var wire = encodePacket(payload, spec.blockSize, lengthInClear = true)
+      var wire = encodePacket(sendPayloadView, spec.blockSize, lengthInClear = true)
       s.keys.toPeer.cipher.ctrCryptInPlace(wire.toOpenArray(4, wire.high))
       let m = computeMac(s.keys.toPeer.mac, s.keys.toPeer.macKey, s.sendSeq,
         wire.toOpenArray(0, wire.high))
@@ -426,7 +548,7 @@ proc sendPayloadInner(s: var SshSession, payload: openArray[byte]) =
     else:
       # Single buffer: encode, MAC the plaintext FIRST, then encrypt in
       # place (non-ETM MAC covers the unencrypted packet), append tag.
-      var wire = encodePacket(payload, spec.blockSize)
+      var wire = encodePacket(sendPayloadView, spec.blockSize)
       let m = computeMac(s.keys.toPeer.mac, s.keys.toPeer.macKey, s.sendSeq,
         wire.toOpenArray(0, wire.high))
       s.keys.toPeer.cipher.ctrCryptInPlace(wire.toOpenArray(0, wire.high))
@@ -437,7 +559,7 @@ proc sendPayloadInner(s: var SshSession, payload: openArray[byte]) =
       s.bytesSent += uint64(wire.len)
       s.outbox.add(wire)
   elif activeCipher == ckAes128Gcm or activeCipher == ckAes256Gcm:
-    let enc = encodePacket(payload, spec.blockSize, lengthInClear = true)
+    let enc = encodePacket(sendPayloadView, spec.blockSize, lengthInClear = true)
     var plen: array[4, byte]
     for i in 0 ..< 4: plen[i] = enc[i]
     let sealed = s.keys.toPeer.cipher.gcmSealPacket(plen, enc.toOpenArray(4, enc.high))
@@ -448,7 +570,7 @@ proc sendPayloadInner(s: var SshSession, payload: openArray[byte]) =
     s.bytesSent += uint64(wire.len)
     s.outbox.add(wire)
   elif activeCipher == ckChacha20Poly1305:
-    let enc = encodePacket(payload, spec.blockSize, lengthInClear = true)
+    let enc = encodePacket(sendPayloadView, spec.blockSize, lengthInClear = true)
     var plen: array[4, byte]
     for i in 0 ..< 4: plen[i] = enc[i]
     let encLen = s.keys.toPeer.cipher.chachaSealLength(s.sendSeq, plen)
@@ -463,6 +585,9 @@ proc sendPayloadInner(s: var SshSession, payload: openArray[byte]) =
     s.outbox.add(wire)
   else:
     raise newException(SshSessionError, "ssh session: cipher not wired")
+  when defined(nsshCompression):
+    if origPayload.len > 0 and origPayload[0] == 52:
+      s.noteAuthSuccessSent()
   inc s.sendSeq
   inc s.packetsSent
   s.lastSendNanos = nowNanos()
@@ -863,6 +988,11 @@ proc sendNewKeys(s: var SshSession) =
     s.rekey = rsNewKeysSent
   else:
     s.sendActive = true
+    when defined(nsshCompression):
+      # Immediate zlib: compression starts with the first packet under
+      # the new keys. (Delayed zlib@openssh.com waits for auth success.)
+      if s.compAlgSend() == CompZlib:
+        s.compSendActive = true
   if s.role == rServer and s.peerExtInfoC:
     # First message under the new keys: our extension list. Queued via
     # Inner (bypasses the §7.1 rekey gate, like NEWKEYS itself).
@@ -1143,6 +1273,8 @@ proc handleMessage(s: var SshSession, payload: openArray[byte]): seq[SessionEven
     s.cipherS2c = parseCipherKind(sel.cipherS2c)
     s.macC2s = parseMacKind(sel.macC2s)
     s.macS2c = parseMacKind(sel.macS2c)
+    s.compC2s = sel.compC2s
+    s.compS2c = sel.compS2c
     if s.role == rClient:
       var w = initWriter()
       w.writeByte(MsgKexDhInit)
@@ -1187,6 +1319,9 @@ proc handleMessage(s: var SshSession, payload: openArray[byte]): seq[SessionEven
       s.completeRekeyIfDone(result)
       return
     s.recvActive = true
+    when defined(nsshCompression):
+      if s.compAlgRecv() == CompZlib:
+        s.compRecvActive = true
     if s.peerStrictKex:
       s.recvSeq = 0
     if s.sendActive and s.recvActive and s.stage == stNewKeys:
@@ -1268,15 +1403,22 @@ proc receiveBytes*(s: var SshSession, chunk: openArray[byte]): seq[SessionEvent]
     s.stage = stKexInit
   try:
     while true:
-      let (found, p) = s.pullOne()
+      let (found, p0) = s.pullOne()
       if not found:
         break
+      var p = p0
+      when defined(nsshCompression):
+        if s.compRecvActive:
+          p = s.decompressPayload(p)
       inc s.packetsRecv
       # pullOne consumed exactly one packet and advanced recvSeq, so the
       # packet now in handleMessage has this sequence number. Stamp it on
       # every event so upper layers can reference it (UNIMPLEMENTED).
       let pseq = s.recvSeq - 1
       var evs = s.handleMessage(p)
+      when defined(nsshCompression):
+        if p.len > 0 and p[0] == 52:
+          s.noteAuthSuccessReceived()
       for i in 0 ..< evs.len:
         evs[i].seqno = pseq
         result.add(evs[i])

@@ -496,3 +496,76 @@ test "tampered ciphertext aborts session":
   let ev = srv.receiveBytes(wire[0])
   check hasError(ev)
   check srv.stage == stClosed
+
+proc exchangePayload(cli, srv: var SshSession, fromCli: bool,
+                     data: seq[byte]): seq[seq[byte]] =
+  ## Send one app payload one way; return payloads the peer delivered.
+  if fromCli:
+    cli.sendPayload(data)
+  else:
+    srv.sendPayload(data)
+  let (cEv, sEv) = pump(cli, srv)
+  for ev in (if fromCli: sEv else: cEv):
+    if ev.kind == evPacket:
+      result.add(ev.payload)
+
+test "compression opt-in requires -d:nsshCompression build":
+  var cli = initClient(autoTrust = true)
+  when defined(nsshCompression):
+    cli.setCompression(true)
+    check cli.compOffer == @[CompZlibDelayed, CompZlib, CompNone]
+  else:
+    expect ValueError:
+      cli.setCompression(true)
+
+when defined(nsshCompression):
+  test "delayed zlib compression activates after auth success (loopback)":
+    let hk = generateEdKey()
+    var cli = initClient(autoTrust = true)
+    var srv = initServer(hk)
+    cli.setCompression(true)
+    srv.setCompression(true)
+    cli.startHandshake()
+    srv.startHandshake()
+    discard pump(cli, srv)
+    check cli.stage == stOpen and srv.stage == stOpen
+    check cli.compC2s == CompZlibDelayed
+    check srv.compS2c == CompZlibDelayed
+    check not cli.compSendActive and not srv.compSendActive
+    # Pre-auth traffic rides uncompressed and verbatim.
+    let pre = @[50'u8, 1, 2, 3]
+    check exchangePayload(cli, srv, true, pre) == @[pre]
+    check not cli.compSendActive and not srv.compSendActive
+    # USERAUTH_SUCCESS (52) from the server flips both directions.
+    check exchangePayload(cli, srv, false, @[52'u8]) == @[@[52'u8]]
+    check cli.compSendActive and cli.compRecvActive
+    check srv.compSendActive and srv.compRecvActive
+    # Large compressible payloads round-trip in both directions.
+    var big = @[94'u8]
+    for _ in 0 ..< 20000:
+      big.add(byte('a'))
+    check exchangePayload(cli, srv, true, big) == @[big]
+    check exchangePayload(cli, srv, false, big) == @[big]
+    # A second, different payload reuses the stream (window carries).
+    var big2 = @[94'u8]
+    for _ in 0 ..< 5000:
+      big2.add(byte('b'))
+    check exchangePayload(cli, srv, true, big2) == @[big2]
+
+  test "immediate zlib compression active from NEWKEYS (loopback)":
+    let hk = generateEdKey()
+    var cli = initClient(autoTrust = true)
+    var srv = initServer(hk)
+    cli.compOffer = @[CompZlib, CompNone]
+    srv.compOffer = @[CompZlib, CompNone]
+    cli.startHandshake()
+    srv.startHandshake()
+    discard pump(cli, srv)
+    check cli.compC2s == CompZlib and srv.compC2s == CompZlib
+    check cli.compSendActive and cli.compRecvActive
+    check srv.compSendActive and srv.compRecvActive
+    var big = @[94'u8]
+    for _ in 0 ..< 20000:
+      big.add(byte('z'))
+    check exchangePayload(cli, srv, true, big) == @[big]
+    check exchangePayload(cli, srv, false, big) == @[big]

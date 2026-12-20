@@ -47,7 +47,8 @@ proc newSshClient*(address: string, port: int, autoTrust = false,
            onRekey: proc(c: SshClient) {.closure.} = nil,
            rekeyPolicy: RekeyPolicy = defaultRekeyPolicy(),
            keepaliveIntervalMs = 0,
-           idleTimeoutMs = 0): SshClient =
+           idleTimeoutMs = 0,
+           compression = false): SshClient =
   result = SshClient(loop: newLoop(), session: initClient(autoTrust),
                      onReady: onReady, onPacket: onPacket,
                      onDisconnect: onDisconnect, onError: onError,
@@ -71,6 +72,7 @@ proc newSshClient*(address: string, port: int, autoTrust = false,
     result.session.onHostKey = onHostKey
   result.session.policy = rekeyPolicy
   result.session.setKeepalive(keepaliveIntervalMs, idleTimeoutMs)
+  result.session.setCompression(compression)
   let cli = result
   cli.loop.connect(address, port,
     onConnect = proc(conn: Connection) =
@@ -123,12 +125,13 @@ proc dial*(address: string, port: int, autoTrust = false,
            onRekey: proc(c: SshClient) {.closure.} = nil,
            rekeyPolicy: RekeyPolicy = defaultRekeyPolicy(),
            keepaliveIntervalMs = 0,
-           idleTimeoutMs = 0): SshClient =
+           idleTimeoutMs = 0,
+           compression = false): SshClient =
   ## Alias for newSshClient.
   newSshClient(address, port, autoTrust, onReady, onPacket, onDisconnect,
     onError, onClose, cipherOffer, kexOffer, macOffer, verifyMode,
     knownHostsFile, onHostKey, onRekey, rekeyPolicy, keepaliveIntervalMs,
-    idleTimeoutMs)
+    idleTimeoutMs, compression)
 
 proc poll*(cli: SshClient, timeoutMs = 25) =
   ## Drive the client's owned event loop once, then keepalive timers.

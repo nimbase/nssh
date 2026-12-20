@@ -38,6 +38,7 @@ type
     onClose*: proc(c: ServerConn) {.closure.}
     onRekey*: proc(c: ServerConn) {.closure.}
     rekeyPolicy*: RekeyPolicy
+    compression*: bool
     keepaliveIntervalMs*: int
     idleTimeoutMs*: int
 
@@ -59,7 +60,8 @@ proc newSshServer*(hostKey: EdKeyPair, address: string, port: int,
                    rekeyPolicy: RekeyPolicy = defaultRekeyPolicy(),
                    keepaliveIntervalMs = 0,
                    idleTimeoutMs = 0,
-                   rsaHostKey: RsaKeyPair = RsaKeyPair()): SshServer =
+                   rsaHostKey: RsaKeyPair = RsaKeyPair(),
+                   compression = false): SshServer =
   ## Ed25519 host key server; pass `rsaHostKey` to also offer
   ## rsa-sha2-256/512 (both keys on one server, signed per negotiation).
   result = SshServer(loop: newLoop(), hostKey: hostKey,
@@ -70,6 +72,7 @@ proc newSshServer*(hostKey: EdKeyPair, address: string, port: int,
                      onReady: onReady, onPacket: onPacket,
                      onDisconnect: onDisconnect, onError: onError,
                      onClose: onClose, onRekey: onRekey,
+                     compression: compression,
                      rekeyPolicy: rekeyPolicy,
                      keepaliveIntervalMs: keepaliveIntervalMs,
                      idleTimeoutMs: idleTimeoutMs)
@@ -92,6 +95,7 @@ proc newSshServer*(hostKey: EdKeyPair, address: string, port: int,
         sc.session.macOffer = macOffer
       sc.session.policy = srv.rekeyPolicy
       sc.session.setKeepalive(srv.keepaliveIntervalMs, srv.idleTimeoutMs)
+      sc.session.setCompression(srv.compression)
       srv.conns[key(conn)] = sc
       sc.session.startHandshake()
       flushOutbox(conn, sc.session)
@@ -140,12 +144,14 @@ proc newSshServer*(rsaHostKey: RsaKeyPair, address: string, port: int,
                    onRekey: proc(c: ServerConn) {.closure.} = nil,
                    rekeyPolicy: RekeyPolicy = defaultRekeyPolicy(),
                    keepaliveIntervalMs = 0,
-                   idleTimeoutMs = 0): SshServer =
+                   idleTimeoutMs = 0,
+                   compression = false): SshServer =
   ## RSA-only host key server: offers rsa-sha2-256/512 and signs with
   ## `rsaHostKey` (see `loadRsaPrivateKey` / `generateRsaKeyPair`).
   newSshServer(default(EdKeyPair), address, port, onReady, onPacket,
     onDisconnect, onError, onClose, cipherOffer, kexOffer, macOffer,
-    onRekey, rekeyPolicy, keepaliveIntervalMs, idleTimeoutMs, rsaHostKey)
+    onRekey, rekeyPolicy, keepaliveIntervalMs, idleTimeoutMs, rsaHostKey,
+    compression)
 
 proc poll*(srv: SshServer, timeoutMs = 25) =
   ## Drive the server's owned event loop once, then keepalive timers.
