@@ -496,7 +496,7 @@ gracefully when OpenSSH is missing. `examples/sftp_loopback.nim` and
 - [x] Opt-in compression: `zlib` (immediate) and `zlib@openssh.com`
   (delayed until after auth) behind `-d:nsshCompression`, via
   pkg/archive chunked DEFLATE; off by default, capped decompression
-- [x] Known-hosts verification with strict and trust-on-first-use modes
+- [x] Known-hosts verification with strict and trust-on-first-use modes, including hashed (`|1|`) entries
 - [x] Transparent RFC 4253 rekeying with automatic triggers (1 GB / 1M packets / 3600 s)
 - [x] Opt-in keepalive IGNORE timer plus idle timeout
 - [x] Sequence numbers raise instead of wrapping

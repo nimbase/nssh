@@ -1328,7 +1328,7 @@ test "G: our client requests a remote forward from system sshd":
 
 # ── H: OUR client verifies an RSA host key on system sshd ───────────────────
 
-proc runOurClientOnRsaSshd(): bool =
+proc runOurClientOnRsaSshd(hashPin = false): bool =
   ## System `sshd` with an RSA host key only; our client verifies the
   ## rsa-sha2 signature and pins the key via a strict known_hosts file
   ## (exercises the generalized blob-based known-hosts path too).
@@ -1364,6 +1364,8 @@ proc runOurClientOnRsaSshd(): bool =
     "PubkeyAcceptedAlgorithms ssh-ed25519\n")
   writeFile(tmp / "known_hosts",
     encodeKnownHostsLine("127.0.0.1", port, HostKeyRsa, pubBlob) & "\n")
+  if hashPin:
+    doAssert execShellCmd("ssh-keygen -q -H -f " & tmp / "known_hosts") == 0
   let sshdBin = findExe("sshd")
   doAssert sshdBin != ""
   let sshdProc = startProcess(sshdBin,
@@ -1461,6 +1463,11 @@ test "H: our client verifies an RSA host key on system sshd":
   if not (haveTool("sshd") and haveTool("ssh-keygen")):
     skip()
   check runOurClientOnRsaSshd()
+
+test "L: our client strict-verifies a hashed known_hosts pin":
+  if not (haveTool("sshd") and haveTool("ssh-keygen")):
+    skip()
+  check runOurClientOnRsaSshd(hashPin = true)
 
 # ── I: system ssh verifies OUR rsa-sha2 host-key signatures ─────────────────
 

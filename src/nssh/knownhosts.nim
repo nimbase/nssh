@@ -4,9 +4,9 @@
 #   hosts SP alg SP base64 [SP comment]
 # where hosts is a comma-separated list of host patterns, each either
 # `host`, `host,host2`, `[host]:port`, or hashed `|1|salt|hash`.
-# MVP scope: plain hosts + `[host]:port`; ed25519 and RSA keys. Hashed
-# entries, markers (@revoked/@cert-authority), and other key types raise
-# a descriptive error instead of being silently skipped.
+# MVP scope: plain hosts + `[host]:port` + hashed `|1|` entries;
+# ed25519 and RSA keys. Markers (@revoked/@cert-authority) and other
+# key types raise a descriptive error instead of being silently skipped.
 
 import std/base64
 import std/sequtils
@@ -40,15 +40,45 @@ proc parseHostPattern*(pat: string): tuple[host: string, port: int] =
       raise newException(KnownHostsError, "ssh known_hosts: bad port " & p)
   if p.startsWith("|1|") or p.startsWith("|"):
     raise newException(KnownHostsError,
-      "ssh known_hosts: hashed hosts unsupported, unhash to use")
+      "ssh known_hosts: hashed host pattern (use parseHashedHostPattern)")
   if p.startsWith("@"):
     raise newException(KnownHostsError,
       "ssh known_hosts: markers unsupported: " & p)
   return (p, -1)
 
+proc decodeHashedPart(s, what: string): seq[byte] =
+  try:
+    result = cast[seq[byte]](base64.decode(s))
+  except ValueError as e:
+    raise newException(KnownHostsError,
+      "ssh known_hosts: bad base64 in hashed host " & what & ": " & e.msg)
+  if base64.encode(result) != s:
+    raise newException(KnownHostsError,
+      "ssh known_hosts: non-canonical base64 in hashed host " & what)
+
+proc parseHashedHostPattern*(pat: string):
+    tuple[salt, hostHash: seq[byte]] =
+  ## `|1|base64-salt|base64-hash` from a hashed known_hosts entry.
+  ## Salt and HMAC-SHA1 hash are both the 20-byte SHA-1 size OpenSSH
+  ## writes; anything else is malformed and fails closed.
+  let p = pat.strip()
+  let parts = p.split('|')
+  if parts.len != 4 or parts[0].len != 0:
+    raise newException(KnownHostsError,
+      "ssh known_hosts: malformed hashed host pattern")
+  if parts[1] != "1":
+    raise newException(KnownHostsError,
+      "ssh known_hosts: unsupported hashed host version " & parts[1])
+  result.salt = decodeHashedPart(parts[2], "salt")
+  result.hostHash = decodeHashedPart(parts[3], "hash")
+  if result.salt.len != 20 or result.hostHash.len != 20:
+    raise newException(KnownHostsError,
+      "ssh known_hosts: hashed host salt/hash must be 20 bytes")
+
 proc parseKnownHostsLine*(line: string): seq[KnownHostEntry] =
   ## Expand one line into entries (one per host pattern). Raises on
-  ## empty/comment, hashed hosts, markers, or non-ed25519/non-RSA algorithms.
+  ## empty/comment lines, malformed hashed hosts, markers, or
+  ## non-ed25519/non-RSA algorithms.
   result = @[]
   let s = line.strip()
   if s.len == 0 or s[0] == '#':
@@ -75,9 +105,16 @@ proc parseKnownHostsLine*(line: string): seq[KnownHostEntry] =
   else:
     discard parseRsaPubBlob(blob.toOpenArrayByte(0, blob.high))
   for pat in parts[0].split(','):
-    let (host, port) = parseHostPattern(pat.strip())
-    result.add(KnownHostEntry(host: host, port: port, alg: parts[1],
-      blob: blob.toOpenArrayByte(0, blob.high).toSeq()))
+    let p = pat.strip()
+    if p.startsWith("|"):
+      let (salt, hostHash) = parseHashedHostPattern(p)
+      result.add(KnownHostEntry(host: "", port: -1, alg: parts[1],
+        blob: blob.toOpenArrayByte(0, blob.high).toSeq(),
+        hostSalt: salt, hostHash: hostHash))
+    else:
+      let (host, port) = parseHostPattern(p)
+      result.add(KnownHostEntry(host: host, port: port, alg: parts[1],
+        blob: blob.toOpenArrayByte(0, blob.high).toSeq()))
 
 proc loadKnownHosts*(path: string): seq[KnownHostEntry] =
   ## Load a known_hosts file, skipping blanks/comments, failing on
@@ -101,7 +138,7 @@ proc matchKnownHostEntry*(entries: openArray[KnownHostEntry], host: string,
       continue
     if e.port != -1 and port != 0 and e.port != port:
       continue
-    if e.host.len > 0 and host.len > 0 and e.host != host:
+    if not e.hostMatchesKnownEntry(host, port):
       continue
     return true
   return false

@@ -1,3 +1,4 @@
+import std/base64
 import std/strutils
 import std/unittest
 import std/os
@@ -255,6 +256,74 @@ test "known_hosts parse, match, file round trip":
     HostKeyEd25519, encodePubBlob(kp.pubkey))
   removeFile(path)
   removeDir(dir)
+
+test "hashed known_hosts parse and match (OpenSSH vectors)":
+  # Salt/hash pairs produced by `ssh-keygen -H` for example.com and
+  # [example.com]:2222 (HMAC-SHA1 over the canonical host string).
+  let kp = generateEdKey()
+  let blob = encodePubBlob(kp.pubkey)
+  let b64 = base64.encode(blob)
+  let plainHash = "|1|XSPvfeXhR6WctGD9VqBGn75SU2I=|fFPMOuoS2nkZvLrSRU4Yz4alLms="
+  let entries = parseKnownHostsLine(plainHash & " " & HostKeyEd25519 & " " & b64)
+  check entries.len == 1
+  check entries[0].host == ""
+  check entries[0].port == -1
+  check entries[0].hostSalt.len == 20
+  check entries[0].hostHash.len == 20
+  check matchKnownHostEntry(entries, "example.com", 22, HostKeyEd25519, blob)
+  check matchKnownHostEntry(entries, "EXAMPLE.COM", 22, HostKeyEd25519, blob)
+  check not matchKnownHostEntry(entries, "other.com", 22, HostKeyEd25519, blob)
+  check not matchKnownHostEntry(entries, "example.com", 2222,
+    HostKeyEd25519, blob)
+  let other = generateEdKey()
+  check not matchKnownHostEntry(entries, "example.com", 22, HostKeyEd25519,
+    encodePubBlob(other.pubkey))
+  let portHash = "|1|7mtWgcJr6BhqrY0MM+nSM/ydSOU=|Zj/th7mccIgNCGKuO6zdav9GLjo="
+  let portEntries = parseKnownHostsLine(
+    portHash & " " & HostKeyEd25519 & " " & b64)
+  check matchKnownHostEntry(portEntries, "example.com", 2222,
+    HostKeyEd25519, blob)
+  check matchKnownHostEntry(portEntries, "EXAMPLE.COM", 2222,
+    HostKeyEd25519, blob)
+  check not matchKnownHostEntry(portEntries, "example.com", 22,
+    HostKeyEd25519, blob)
+  # Mixed plain + hashed file loads both forms.
+  let dir = getTempDir() / "nssh-knownhosts-hash-test"
+  createDir(dir)
+  defer: removeDir(dir)
+  let path = dir / "known_hosts"
+  writeFile(path, encodeKnownHostsLine("plain.example", 22,
+      HostKeyEd25519, blob) & "\n" &
+    plainHash & " " & HostKeyEd25519 & " " & b64 & "\n")
+  let loaded = loadKnownHosts(path)
+  check loaded.len == 2
+  check matchKnownHostEntry(loaded, "plain.example", 22, HostKeyEd25519, blob)
+  check matchKnownHostEntry(loaded, "example.com", 22, HostKeyEd25519, blob)
+  # Malformed hashed patterns fail closed.
+  expect KnownHostsError:
+    discard parseKnownHostsLine("|2|XSPvfeXhR6WctGD9VqBGn75SU2I=|" &
+      "fFPMOuoS2nkZvLrSRU4Yz4alLms= " & HostKeyEd25519 & " " & b64)
+  expect KnownHostsError:
+    discard parseKnownHostsLine("|1|XSPvfeXhR6WctGD9VqBGn75SU2I=|c2hvcnQ= " &
+      HostKeyEd25519 & " " & b64)
+  expect KnownHostsError:
+    discard parseKnownHostsLine("|1|not-base64!!|fFPMOuoS2nkZvLrSRU4Yz4alLms= " &
+      HostKeyEd25519 & " " & b64)
+
+test "strict host verification accepts hashed pin":
+  let hk = generateEdKey()
+  let hashed = "|1|XSPvfeXhR6WctGD9VqBGn75SU2I=|fFPMOuoS2nkZvLrSRU4Yz4alLms="
+  var cli = initClient(autoTrust = false)
+  cli.verifyMode = vmStrict
+  cli.peerHost = "example.com"
+  cli.peerPort = 22
+  cli.knownHosts = parseKnownHostsLine(hashed & " " & HostKeyEd25519 & " " &
+    base64.encode(encodePubBlob(hk.pubkey)))
+  var srv = initServer(hk)
+  cli.startHandshake()
+  srv.startHandshake()
+  let r = pump(cli, srv)
+  check countKind(r.cEv, evReady) == 1
 
 test "strict host verification rejects unknown, accepts pinned":
   let hk = generateEdKey()

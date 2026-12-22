@@ -11,6 +11,8 @@ import std/sequtils
 import std/monotimes
 import std/strutils
 
+import nimcypher/hash as hashApi
+
 import ./codec
 import ./transport
 import ./kex
@@ -99,9 +101,11 @@ type
 
   KnownHostEntry* = object
     host*: string
-    port*: int  ## -1 = any port
+    port*: int  ## -1 = any port (plain entries)
     alg*: string
     blob*: seq[byte] ## full public key blob (encodePubBlob output)
+    hostSalt*: seq[byte] ## hashed-host (`|1|`) salt; empty for plain entries
+    hostHash*: seq[byte] ## HMAC-SHA1(hostSalt, canonical host string)
 
   SessionEvent* = object
     kind*: EventKind
@@ -922,6 +926,40 @@ proc activatePendingKeys(s: var SshSession) =
     s.pendingMacS2c, s.role == rClient)
   s.hasPendingKeys = true
 
+proc equalBytesConstTime(a, b: openArray[byte]): bool =
+  if a.len != b.len:
+    return false
+  var diff: byte = 0
+  for i in 0 ..< a.len:
+    diff = diff or (a[i] xor b[i])
+  result = diff == 0
+
+proc knownHostString(host: string, port: int): string =
+  ## Canonical string hashed in `|1|` known_hosts entries: the
+  ## lowercased host, port-qualified as `[host]:port` off port 22
+  ## (mirrors OpenSSH's hostfile matching).
+  let lowered = host.toLowerAscii()
+  if port > 0 and port != 22:
+    result = "[" & lowered & "]:" & $port
+  else:
+    result = lowered
+
+proc hostMatchesKnownEntry*(e: KnownHostEntry, host: string,
+    port: int): bool =
+  ## Host/port half of known-hosts matching for one entry. Hashed
+  ## entries verify HMAC-SHA1(salt, canonical string) in constant
+  ## time; plain entries keep the existing exact-host semantics.
+  if e.hostHash.len > 0:
+    if e.hostSalt.len == 0 or host.len == 0:
+      return false
+    let digest = hashApi.sha1Hmac(e.hostSalt,
+      cast[seq[byte]](knownHostString(host, port)))
+    return equalBytesConstTime(digest.toOpenArray(0, digest.high),
+      e.hostHash)
+  if e.host.len > 0 and host.len > 0 and e.host != host:
+    return false
+  true
+
 proc matchKnownHost(s: SshSession, alg: string,
     blob: openArray[byte]): bool =
   for e in s.knownHosts:
@@ -931,7 +969,7 @@ proc matchKnownHost(s: SshSession, alg: string,
       continue
     if e.port != -1 and s.peerPort != 0 and e.port != s.peerPort:
       continue
-    if e.host.len > 0 and s.peerHost.len > 0 and e.host != s.peerHost:
+    if not e.hostMatchesKnownEntry(s.peerHost, s.peerPort):
       continue
     return true
   return false
